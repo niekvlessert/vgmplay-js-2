@@ -1,6 +1,10 @@
 # vgmplay-js-2
 VGMRips VGMPlay transpiled to Javascript, can be used as library for libvgm, player, Chrome/Firefox Extension and standalone MacOS App.
 
+For development context, start with [AGENTS.md](AGENTS.md), the
+[architecture guide](docs/architecture.md), and the
+[verified status and limitations](docs/status.md).
+
 This is a newer version, once based on vgmplay-js. 
 
 Objectives:

@@ -3321,8 +3321,12 @@ VGMPlay_js.prototype._updateProgressBar = function () {
 
 	this._checkTrackEnd();
 
+	const entry = this.activeGame && this.activeGame.playableList ? this.activeGame.playableList[this.currentFileKey] : null;
+	const path = String(entry && entry.filepath ? entry.filepath : (this.currentFileKey || "")).toLowerCase();
+	const isUsf = this._isUsfFile(path);
+
 	if (this.progressContainer) {
-		this.progressContainer.classList.toggle('seeking-disabled', !this.canSeek());
+		this.progressContainer.classList.toggle('seeking-disabled', isUsf);
 	}
 
 	const isLooping = this.loopMode === 1 && this.currentTrackSupportsLoop;
@@ -3370,20 +3374,65 @@ VGMPlay_js.prototype._resetProgressBar = function () {
 };
 
 VGMPlay_js.prototype._onProgressClick = function (e) {
-	if (!this.canSeek()) return;
-	const rect = this.progressContainer.getBoundingClientRect();
-	if (rect.width <= 0) return;
-	const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-	const seconds = ratio * this.getSeekDuration();
-	this._setInfoLoading(true);
-	setTimeout(() => {
-		try {
-			this.seekTo(seconds);
-		} catch (error) {
-			if (this.debugMode) console.error('[VGM] Seek failed:', error);
-		} finally {
-			this._setInfoLoading(false);
+	if (!this.isVGMPlaying || !this.totalSampleCount) return;
+
+	const entry = this.activeGame && this.activeGame.playableList ? this.activeGame.playableList[this.currentFileKey] : null;
+	const path = String(entry && entry.filepath ? entry.filepath : (this.currentFileKey || "")).toLowerCase();
+
+	if (this._isUsfFile(path)) {
+		if (this.debugMode) console.warn("[VGM] Seeking not supported for USF files.");
+		return;
+	}
+
+	var rect = this.progressContainer.getBoundingClientRect();
+	var ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+	var targetSample = Math.floor(ratio * this.totalSampleCount);
+
+	const isMus = path.endsWith('.mus') || (path.endsWith('.lmp') && !path.endsWith('genmidi.lmp'));
+	if (isMus && this.loopMode === 1 && this.currentTrackSupportsLoop && this._loopBaseSamplesByTrack) {
+		const baseLen = this._loopBaseSamplesByTrack.get(this.currentFileKey);
+		if (baseLen && baseLen > 0) {
+			targetSample = targetSample % baseLen;
 		}
+	}
+	this._lastSeekAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+	this._lastSeekWasMUS = isMus;
+	this._setInfoLoading(true);
+
+	setTimeout(() => {
+		// Seek in the VGM engine
+		var seekSecond = Math.floor(targetSample / this.sampleRate);
+		var seekMS = Math.round((targetSample / this.sampleRate - seekSecond) * 1000);
+		this.SeekVGM(seekSecond, seekMS);
+
+		// Update trackers
+		this.samplesGenerated = targetSample; // Keep generation somewhat in sync (optional but good practice)
+		this.visualSamplePosition = targetSample;
+		this.startSample = targetSample;
+		this.emulatorFinished = false; // Reset finished flag on seek
+
+		// Reset fade on seek
+		this.isFadingOut = false;
+		if (this.masterGain && this.context) {
+			const now = this.context.currentTime;
+			const targetGain = this._masterGainTarget ? this._masterGainTarget() : 1.0;
+			this.masterGain.gain.cancelScheduledValues(now);
+			this.masterGain.gain.setValueAtTime(this.masterGain.gain.value, now);
+			this.masterGain.gain.linearRampToValueAtTime(targetGain, now + 0.02);
+		}
+
+		if (this.context && !this.isPlaybackPaused) {
+			this.playbackStartTime = this.context.currentTime;
+		}
+
+		// Clear worklet buffer and re-pump
+		if (this.workletNode) {
+			this.workletNode.port.postMessage({ type: 'stop' });
+			this.workletNode.port.postMessage({ type: 'start' });
+			this._pumpBuffers();
+		}
+
+		this._setInfoLoading(false);
 	}, 0);
 };
 

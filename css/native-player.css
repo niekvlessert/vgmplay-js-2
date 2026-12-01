@@ -237,10 +237,6 @@ body.vgmplayNativeMode > .vgmplayContainer {
   text-overflow: ellipsis;
 }
 
-.native-folder-location {
-  overflow-wrap: anywhere;
-}
-
 .native-search {
   width: 260px;
   height: 28px;

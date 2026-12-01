@@ -1541,8 +1541,9 @@ class VGMPlay_js {
 		}
 	}
 
-	async playFileFromFS(href_object, file, game, key) {
+	async playFileFromFS(href_object, file, game, key, { positionSeconds = 0, isCurrent = () => true } = {}) {
 		return this._withLoadLock(async () => {
+			if (!isCurrent()) return;
 			if (game) {
 				const oldActiveGame = this.activeGame;
 				this.activeGame = this.games[game - 1];
@@ -1619,7 +1620,7 @@ class VGMPlay_js {
 				}
 			}
 
-			if (!this.isPlayable(file)) {
+			if (!isCurrent() || !this.isPlayable(file)) {
 				return;
 			}
 
@@ -1708,7 +1709,7 @@ class VGMPlay_js {
 				} else {
 					this.currentFileKey = key;
 				}
-				this.play();
+				if (positionSeconds <= 0) this.play();
 				const baseSampleCount = this.GetTrackLength() * this.sampleRate / 44100;
 				this.totalSampleCount = baseSampleCount;
 				this.trackLengthSeconds = Math.round(this.totalSampleCount / this.sampleRate);
@@ -1751,6 +1752,11 @@ class VGMPlay_js {
 				//console.log("ChipInfoString: " + this.GetChipInfoString());
 				this.currentTrackSupportsLoop = this._trackSupportsLoop();
 				this._applyLoopMode();
+				if (positionSeconds > 0) {
+					// Open and position the decoder before allowing the worklet to render.
+					this._isLoadingFile = false;
+					this.play(positionSeconds);
+				}
 				this._updateHighlight();
 				this._updateMemoryDisplay();
 			} finally {

@@ -1,0 +1,71 @@
+package com.vgmplay.nativeplayer;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Session-owned queue. IDs survive reordering and never alias a removed track. */
+final class PlaybackQueue {
+    static final class Track {
+        final String nativePath, archivePath, suffix, group, title, source, artUri;
+        long id;
+        Track(String nativePath, String archivePath, String suffix, String group, String title, String source, String artUri) {
+            this.nativePath = nativePath; this.archivePath = archivePath; this.suffix = suffix; this.group = group;
+            this.title = title; this.source = source; this.artUri = artUri;
+        }
+        String key() { return key(nativePath, archivePath, suffix); }
+        static String key(String path, String archive, String suffix) {
+            return path.length() + ":" + path + archive.length() + ":" + archive + suffix.length() + ":" + suffix;
+        }
+    }
+    private final Map<String, Long> ids = new HashMap<>();
+    private final LinkedHashMap<String, Track> tracks = new LinkedHashMap<>();
+    private long nextId = 1;
+    void replace(List<Track> snapshot) {
+        tracks.clear();
+        for (Track track : snapshot) {
+            if (track.nativePath.isEmpty() || tracks.containsKey(track.key())) continue;
+            Long id = ids.get(track.key());
+            if (id == null) { id = nextId++; ids.put(track.key(), id); }
+            track.id = id;
+            tracks.put(track.key(), track);
+        }
+    }
+    List<Track> items() { return new ArrayList<>(tracks.values()); }
+    List<Track> sessionItems(Track active) {
+        List<Track> items = new ArrayList<>();
+        if (active == null) return items;
+        for (Track track : tracks.values()) {
+            if (active.group.equals(track.group)) items.add(track);
+        }
+        // Keep large groups within a reasonable MediaSession queue size.
+        if (items.size() <= 100) return items;
+        int start = Math.max(0, Math.min(items.indexOf(active) - 50, items.size() - 100));
+        return new ArrayList<>(items.subList(start, start + 100));
+    }
+
+    static boolean sameSessionItems(List<Track> left, List<Track> right) {
+        if (left.size() != right.size()) return false;
+        for (int i = 0; i < left.size(); i++) {
+            Track a = left.get(i);
+            Track b = right.get(i);
+            if (a.id != b.id || !a.title.equals(b.title) || !a.source.equals(b.source)) return false;
+        }
+        return true;
+    }
+
+    Track find(long id) {
+        for (Track track : tracks.values()) if (track.id == id) return track;
+        return null;
+    }
+    Track current(String path, String archive, String suffix) { return tracks.get(Track.key(path, archive, suffix)); }
+    Track adjacent(Track current, int direction) {
+        List<Track> list = items();
+        if (list.isEmpty()) return null;
+        int index = current == null ? -1 : list.indexOf(current);
+        if (index < 0) return direction < 0 ? list.get(list.size() - 1) : list.get(0);
+        return list.get((index + (direction < 0 ? -1 : 1) + list.size()) % list.size());
+    }
+}

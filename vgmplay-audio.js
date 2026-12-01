@@ -1,4 +1,66 @@
 export function installAudio(VGMPlay_js) {
+	// Shared transport boundary: callers provide seconds, never mutate render state.
+	VGMPlay_js.prototype.getSeekDuration = function () {
+		if (Number.isFinite(this.totalSampleCount) && this.totalSampleCount > 0 && this.sampleRate > 0) {
+			return this.totalSampleCount / this.sampleRate;
+		}
+		return Number.isFinite(this.trackLengthSeconds) ? this.trackLengthSeconds : 0;
+	};
+
+	VGMPlay_js.prototype.canSeek = function () {
+		if (!this.isVGMPlaying || this._isLoadingFile || !this.SeekVGM ||
+			!Number.isFinite(this.sampleRate) || this.sampleRate <= 0 || this.getSeekDuration() <= 0) return false;
+		const entry = this.activeGame && this.activeGame.playableList && this.activeGame.playableList[this.currentFileKey];
+		const path = String(entry && entry.filepath || this.currentFileKey || '').split('|track=')[0];
+		if (this._isUsfFile(path)) return false;
+		// Retain the native transport's restrictions consistently across both UIs.
+		return this.loopMode !== 1 && !(this.IsVGMStream && this.IsVGMStream());
+	};
+
+	VGMPlay_js.prototype.seekTo = function (seconds) {
+		if (!Number.isFinite(seconds) || !this.canSeek()) return false;
+		const duration = this.getSeekDuration();
+		const targetMs = Math.min(Math.round(Math.max(0, Math.min(seconds, duration)) * 1000), Math.floor(duration * 1000));
+		this.SeekVGM(Math.floor(targetMs / 1000), targetMs % 1000);
+
+		const targetSample = targetMs * this.sampleRate / 1000;
+		this.samplesGenerated = targetSample;
+		this.visualSamplePosition = targetSample;
+		this.startSample = targetSample;
+		this.playbackStartTime = this.context ? this.context.currentTime : 0;
+		this.emulatorFinished = false;
+		this.isFadingOut = false;
+		const entry = this.activeGame && this.activeGame.playableList && this.activeGame.playableList[this.currentFileKey];
+		const path = String(entry && entry.filepath || this.currentFileKey || '').split('|track=')[0].toLowerCase();
+		this._lastSeekAt = performance.now();
+		this._lastSeekWasMUS = path.endsWith('.mus') || (path.endsWith('.lmp') && !path.endsWith('genmidi.lmp'));
+		if (this.masterGain && this.context) {
+			const now = this.context.currentTime;
+			const targetGain = this._masterGainTarget();
+			this.masterGain.gain.cancelScheduledValues(now);
+			this.masterGain.gain.setValueAtTime(this.masterGain.gain.value, now);
+			this.masterGain.gain.linearRampToValueAtTime(targetGain, now + 0.02);
+		}
+
+		// Stop clears queued audio AND the partially consumed worklet chunk.
+		// Paused seeks leave it stopped; play() must prime fresh audio on resume.
+		this.generatingAudio = false;
+		if (this.workletNode) {
+			this.workletNode.port.postMessage({ type: 'stop' });
+			if (!this.isPlaybackPaused) {
+				if (this.context && this.context.state === 'suspended') {
+					this.context.resume().catch(error => {
+						if (this.debugMode) console.error('[VGM] Audio resume after seek failed:', error);
+					});
+				}
+				this.workletNode.port.postMessage({ type: 'start' });
+				this._pumpBuffers();
+				this.generatingAudio = this.isVGMPlaying && !this.isPlaybackPaused;
+			}
+		}
+		return true;
+	};
+
 	VGMPlay_js.prototype._masterGainTarget = function () {
 		try {
 			if (this.nativeMode && this._nativeLibraryApp && this._nativeLibraryApp.config) {
@@ -358,7 +420,7 @@ if (this._initCache && !this._cacheReady) {
 		return this._loadLock;
 	};
 
-	VGMPlay_js.prototype.play = function () {
+	VGMPlay_js.prototype.play = function (positionSeconds = 0) {
 		if (this.buttonTogglePlayback) {
 			this.buttonTogglePlayback.innerHTML = "||";
 		}
@@ -383,6 +445,15 @@ if (this._initCache && !this._cacheReady) {
 		if (!this.isVGMPlaying) {
 			this.PlayVGM();
 			this.isVGMPlaying = true;
+			if (positionSeconds > 0) {
+				// Use the same seek policy as the UI while output is still paused.
+				this.isPlaybackPaused = true;
+				try {
+					this.seekTo(positionSeconds);
+				} finally {
+					this.isPlaybackPaused = false;
+				}
+			}
 		}
 		this._startPsfPrefill();
 		if (this.isMobile) {

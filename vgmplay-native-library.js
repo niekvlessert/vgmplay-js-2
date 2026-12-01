@@ -244,6 +244,7 @@
       this.homeRomsLoaded = false;
       this._loadingTrack = false;
       this._playSequence = 0;
+      this._nativeCatalogSequence = 0;
       this.maxResidentArchives = 2;
       this.residentArchiveIds = [];
       this.nativeStepTimeoutMs = 15000;
@@ -259,8 +260,8 @@
           <div class="native-brand">VGMPlay-JS</div>
           <div class="native-path" data-role="path">No folder selected</div>
           <div class="native-spacer"></div>
-          <button class="native-topbar-btn" data-role="open-folder" title="Open music folder" hidden>Open Folder</button>
-          <button class="native-topbar-btn" data-role="scan-archives" title="Scan all archives">Scan Archives</button>
+          <button class="native-topbar-btn" data-role="open-folder" title="Add a folder without replacing your existing folders" hidden>+ Add music folder</button>
+          <button class="native-topbar-btn" data-role="scan-archives" title="Scan unindexed archives" disabled>Scan Archives</button>
           <button class="native-settings-btn" data-role="settings" title="Settings">Settings</button>
           <div class="native-settings-popover" data-role="settings-popover" hidden>
             <button class="native-settings-close" data-role="settings-close" type="button" title="Close settings">x</button>
@@ -275,7 +276,7 @@
             <button class="native-settings-action" data-role="force-audio-focus" type="button" hidden>Force Android audio focus</button>
             <div class="native-settings-section native-build-info" data-role="build-info" hidden></div>
             <div class="native-settings-section" data-role="native-library-settings" hidden>
-              <div class="native-settings-section-title">Native Libraries</div>
+              <div class="native-settings-section-title">Music folders</div>
               <label><input type="checkbox" data-role="show-included-music" /> Show included music</label>
               <button class="native-settings-danger" data-role="delete-included-music" type="button">Remove included music from library</button>
               <div class="native-settings-note" data-role="included-music-note"></div>
@@ -542,11 +543,11 @@
       }
       if (this.progressTrackEl) {
         this.progressTrackEl.addEventListener('click', (e) => {
-          if (this.player && this.player.loopMode === 1) return;
-          if (!this.player || !this.player.trackLengthSeconds) return;
+          if (!this.player || !this.player.canSeek || !this.player.canSeek()) return;
           const rect = this.progressTrackEl.getBoundingClientRect();
+          if (rect.width <= 0) return;
           const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-          const targetSec = ratio * this.player.trackLengthSeconds;
+          const targetSec = ratio * this.player.getSeekDuration();
           this.seekTo(targetSec);
         });
       }
@@ -608,7 +609,7 @@
       this.rawNativeItems = Array.isArray(items) ? items : [];
       this.rawNativeOptions = { ...options };
       if (options.librarySettings) this.updateNativeLibrarySettings(options.librarySettings);
-      this.pathEl.textContent = this.rootUrl || this.rootName;
+      if (!window.VGMPLAY_ANDROID_PLAYER) this.pathEl.textContent = this.rootUrl || this.rootName;
       this.pageOffsets = {};
       this.selectedId = null;
       this.clearResidentArchiveCache();
@@ -639,19 +640,27 @@
 
     maybeRunFirstStartupIncludedArchiveScan() {
       if (!this.firstRunAutoScanPending || this._firstRunAutoScanStarted) return;
-      const includedArchives = this.entries.filter((entry) => isArchiveEntry(entry) && this.isIncludedMusicEntry(entry));
+      const includedArchives = this.pendingArchiveScans().filter(entry => this.isIncludedMusicEntry(entry));
       if (!includedArchives.length) return;
       this._firstRunAutoScanStarted = true;
-      this.firstRunAutoScanPending = false;
-      this.config.firstRunIncludedArchiveScanDone = true;
-      this.saveConfig();
+      const android = !!window.VGMPLAY_ANDROID_PLAYER;
+      // The service may receive a MediaController play request immediately after
+      // library publication. Do not lock out that request with a first-run scan.
       setTimeout(() => {
+        if (android && (this._nativeAutoRequestToken || this._loadingTrack || (this.player && this.player.isVGMPlaying))) {
+          this._firstRunAutoScanStarted = false;
+          return; // Keep the pending scan for a later idle startup.
+        }
+        this.firstRunAutoScanPending = false;
+        this.config.firstRunIncludedArchiveScanDone = true;
+        this.saveConfig();
         this.scanAllArchives({
           force: true,
           archives: includedArchives,
+          workerCount: android ? 1 : undefined,
           reason: 'firstRunIncluded'
         });
-      }, 250);
+      }, android ? 15000 : 250);
     }
 
     isIncludedMusicEntry(entry) {
@@ -832,12 +841,14 @@
     }
 
     renderTree() {
+      this.updateArchiveScanButton();
+      this.sendAndroidPlaybackQueue();
       this.treeEl.innerHTML = '';
       this.renderChildren('root', 0, this.treeEl);
       if (!this.treeEl.children.length) {
         const empty = document.createElement('div');
         empty.className = 'native-help';
-        empty.textContent = this.entries.length ? 'No matching entries.' : 'Choose File > Open Folder to load a local library.';
+        empty.textContent = this.entries.length ? 'No matching entries.' : window.VGMPLAY_ANDROID_PLAYER ? 'Tap Add music folder and select the folder containing your music.' : 'Choose File > Open Folder to load a local library.';
         this.treeEl.appendChild(empty);
       }
     }
@@ -871,7 +882,29 @@
       if (this.mobileNowStatusEl && this.statusEl) this.mobileNowStatusEl.textContent = this.statusEl.textContent || 'Idle';
     }
 
-    sendNativeMediaState({ force = false, stopped = false, requestToken = 0 } = {}) {
+    androidPlaybackQueueItems() {
+      return this.playableEntries({ includeSearch: false }).filter(entry => entry.item && entry.item.nativePath).map(entry => ({
+        nativePath: entry.item.nativePath,
+        archivePath: entry.archivePath || '',
+        suffix: entry.archiveTrackPathSuffix || this.trackPathSuffixFor(entry) || '',
+        group: entry.parentId || 'root',
+        title: this.displayNameFor(entry),
+        source: this.mediaSourceFor(entry),
+        artUri: entry.metadata && entry.metadata.coverUrl || ''
+      }));
+    }
+
+    sendAndroidPlaybackQueue() {
+      const bridge = window.VGMPLAY_ANDROID_PLAYER && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativePlaybackQueue;
+      if (!bridge) return;
+      const items = this.androidPlaybackQueueItems();
+      const key = JSON.stringify(items);
+      if (key === this._lastAndroidPlaybackQueue) return;
+      this._lastAndroidPlaybackQueue = key;
+      bridge.postMessage({ items });
+    }
+
+    sendNativeMediaState({ force = false, stopped = false, requestToken = 0, userTransport = false } = {}) {
       if (!window.VGMPLAY_ANDROID_PLAYER || !window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.nativeMediaState) return;
       const p = this.player;
       const entry = this.playingEntry;
@@ -896,13 +929,16 @@
         stopped: reallyStopped && !playing && !paused,
         durationMs: p && p.trackLengthSeconds ? Math.round(p.trackLengthSeconds * 1000) : 0,
         positionMs: Math.round(positionSeconds * 1000),
+        canSeek: !!(p && p.canSeek && p.canSeek()),
         loopMode: p ? (Number(p.loopMode) || 0) : 0,
         randomMode: p ? (Number(p.randomMode) || 0) : 0,
         loopLabel: p && Number(p.loopMode) === 1 ? 'Loop ON: Track' : (p && Number(p.loopMode) === 2 ? 'Loop ON: All' : 'Loop: Off'),
         randomLabel: p && Number(p.randomMode) === 2 ? 'Random ON: All' : (p && Number(p.randomMode) === 1 ? 'Random ON: Game' : 'Random: Off'),
         errorMessage: this._nativeMediaErrorMessage || '',
-        requestToken: Number(requestToken || this._nativePlayingRequestToken || this._nativeAutoRequestToken || 0)
+        requestToken: Number(requestToken || this._nativePlayingRequestToken || 0),
+        userTransport
       };
+      this.sendAndroidPlaybackQueue();
       const key = JSON.stringify(payload);
       if (!force && key === this._lastNativeMediaStateKey) return;
       this._lastNativeMediaStateKey = key;
@@ -912,7 +948,7 @@
     sendNativePrepareState(stage, message = '', requestToken = 0, entry = null) {
       if (!window.VGMPLAY_ANDROID_PLAYER || !window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.nativeMediaPrepareState) return;
       const token = Number(requestToken || 0);
-      if (!token) return;
+      if (!token && stage !== 'localSelection') return;
       const target = entry || this.playingEntry || (this.selectedId && this.byId.get(this.selectedId)) || null;
       window.webkit.messageHandlers.nativeMediaPrepareState.postMessage({
         stage: stage || 'preparing',
@@ -943,15 +979,9 @@
       this._nativePrepareTimer = null;
     }
 
-    async withNativePrepareHeartbeat(stage, message, requestToken, entry, work) {
-      if (!requestToken) return await work();
-      this.sendNativePrepareState(stage, message, requestToken, entry);
-      return await work();
-    }
-
     nativePlaybackStepTimeout(entry, requestToken) {
-      if (requestToken && entry && entry.archiveParentId) return 45000;
-      if (requestToken && isArchiveEntry(entry)) return 45000;
+      if (requestToken && entry && entry.archiveParentId) return 150000;
+      if (requestToken && isArchiveEntry(entry)) return 150000;
       return this.nativeStepTimeoutMs;
     }
 
@@ -967,11 +997,11 @@
     currentPlaybackSeconds() {
       const p = this.player;
       if (!p) return 0;
-      if (p.visualSamplePosition && p.sampleRate) return Math.max(0, p.visualSamplePosition / p.sampleRate);
-      if (p.context && !p.isPlaybackPaused && p.playbackStartTime) {
+      if (p.context && p.isVGMPlaying && !p.isPlaybackPaused && Number.isFinite(p.playbackStartTime)) {
         const elapsed = p.context.currentTime - p.playbackStartTime;
         return Math.max(0, (p.startSample && p.sampleRate ? p.startSample / p.sampleRate : 0) + elapsed);
       }
+      if (p.sampleRate && Number.isFinite(p.visualSamplePosition)) return Math.max(0, p.visualSamplePosition / p.sampleRate);
       return Math.max(0, this.fakeProgress || 0);
     }
 
@@ -989,6 +1019,12 @@
 
     updateNativeLibrarySettings(settings) {
       this.nativeLibrarySettings = settings || null;
+      if (window.VGMPLAY_ANDROID_PLAYER && this.pathEl) {
+        const enabled = (settings?.dirs || []).filter(dir => dir.enabled && dir.readable);
+        const names = enabled.map(dir => dir.name || 'Music');
+        this.pathEl.textContent = names.length ? 'Music folders: ' + names.join(', ') : 'No personal music folders added';
+        this.pathEl.title = this.pathEl.textContent;
+      }
       this.renderNativeLibrarySettings();
     }
 
@@ -1038,16 +1074,18 @@
     renderNativeDirectoryList(dirs) {
       if (!this.nativeDirListEl) return;
       if (!dirs.length) {
-        this.nativeDirListEl.innerHTML = '<div class="native-settings-note">No personal folders stored.</div>';
+        this.nativeDirListEl.innerHTML = '<div class="native-settings-note">No personal folders added. Tap Add music folder above to add one or more.</div>';
         return;
       }
       this.nativeDirListEl.innerHTML = dirs.map((dir, index) => {
         const disabled = dir.readable ? '' : ' disabled';
-        const note = dir.readable ? ((Number(dir.musicCount) || 0) > 0 ? 'music found' : 'no supported music found') : 'not readable';
+        const count = Number(dir.musicCount) || 0;
+        const note = !dir.readable ? 'Access unavailable' : (dir.enabled ? 'In library' : 'Hidden') + ' · ' + count + (count === 1 ? ' music file' : ' music files');
         return `
           <div class="native-settings-dir-row" data-index="${index}">
             <label><input type="checkbox" data-role="native-dir-visible" ${dir.enabled ? 'checked' : ''}${disabled} /> <span>${escapeHtml(dir.name || 'Music')}</span></label>
             <button class="native-settings-danger" data-role="native-dir-delete" type="button">Remove from VGMPlay-JS</button>
+            ${dir.location ? `<div class="native-settings-note native-folder-location">${escapeHtml(dir.location)}</div>` : ''}
             <div class="native-settings-note">${escapeHtml(note)}</div>
           </div>`;
       }).join('');
@@ -1090,13 +1128,13 @@
       for (const entry of list) this.renderRow(entry, depth, container);
     }
 
-    visibleChildren(parentId) {
+    visibleChildren(parentId, { includeSearch = true } = {}) {
       let list = this.children.get(parentId) || [];
       list = list.filter((entry) => !entry.hidden);
       if (!this.config.showUnsupported) {
         list = list.filter((entry) => entry.type !== 'unsupported' && !this.isUnsupportedOnlyArchive(entry));
       }
-      if (this.matchedIds) list = list.filter((entry) => this.matchedIds.has(entry.id));
+      if (includeSearch && this.matchedIds) list = list.filter((entry) => this.matchedIds.has(entry.id));
 
       list = Array.from(list);
       if (this.shouldPreserveChildOrder(parentId)) return list;
@@ -1311,42 +1349,6 @@
       this.infoEl.innerHTML = '<div class="native-help"><strong>Welcome to VGMPlay-JS</strong><br>Open a local folder, hover entries to inspect metadata, tap playable tracks to load and play, and use search to filter by path or format.<br><br>Keyboard: Space = play/pause, Arrow keys = prev/next, Escape = back.</div>';
     }
 
-    showSkippedArchivesPopup(skippedList) {
-      if (!skippedList || !skippedList.length) return;
-      
-      const formatSize = (bytes) => {
-        const mb = bytes / (1024 * 1024);
-        return mb.toFixed(1) + ' MB';
-      };
-      
-      const itemsHtml = skippedList.map((item, idx) => 
-        `<div class="skipped-archive-item">${idx + 1}. ${escapeHtml(item.name)} <span class="skipped-archive-size">(${formatSize(item.size)})</span></div>`
-      ).join('');
-      
-      const popupHtml = `
-        <div class="native-popup-overlay">
-          <div class="native-popup">
-            <div class="native-popup-title">Large Archives Skipped</div>
-            <div class="native-popup-message">The following archives are too large for automatic scanning. Click them manually to index when ready.</div>
-            <div class="native-popup-list">${itemsHtml}</div>
-            <button class="native-popup-ok" data-role="popup-ok">OK</button>
-          </div>
-        </div>
-      `;
-      
-      const overlay = document.createElement('div');
-      overlay.innerHTML = popupHtml;
-      const popup = overlay.firstElementChild;
-      document.body.appendChild(popup);
-      
-      popup.querySelector('[data-role="popup-ok"]').addEventListener('click', () => {
-        popup.remove();
-      });
-      popup.addEventListener('click', (e) => {
-        if (e.target === popup) popup.remove();
-      });
-    }
-
     showQuickScanPopup(workerCount) {
       const existing = document.querySelector('.native-popup-overlay[data-popup="quick-scan"]');
       if (existing) existing.remove();
@@ -1441,12 +1443,33 @@
           ${this.infoRow('Date', m.date || '')}
           ${this.infoRow('VGM Creator', m.creator || '')}
           ${this.infoRow('Chip / engine', m.chip || '')}
-          ${this.infoRow('Duration', m.duration || '')}
-          ${this.infoRow('Loop', m.loop || '')}
+          ${this.audioCapabilityRows(entry)}
           ${this.infoRow('Estimated memory', m.estimatedMemory || '')}
         </div>
         ${m.comments ? `<div class="native-section"><div class="native-section-title">Comments</div><div class="native-comments">${escapeHtml(m.comments)}</div></div>` : ''}
         ${this.renderWarnings(entry)}`;
+    }
+
+    audioCapabilityRows(entry) {
+      if (!entry.playable) return '';
+      const m = entry.metadata || {};
+      const p = this.player;
+      const active = entry === this.playingEntry && p && p.isVGMPlaying && !this._loadingTrack;
+      const duration = active ? p.getSeekDuration() : (entry.audioCapabilities?.duration ?? Number(m.lengthSec));
+      const checked = active || !!entry.audioCapabilities;
+      const loop = active ? p.currentTrackSupportsLoop : entry.audioCapabilities?.loop;
+      const seek = active ? p.canSeek() : entry.audioCapabilities?.seek;
+      const known = Number.isFinite(duration) && duration > 0;
+      const missing = checked ? 'Unavailable' : 'Check by playing';
+      return [
+        this.infoRow('Duration', known ? this.formatTime(Math.round(duration)) : missing),
+        this.infoRow('Automatic track loop', checked ? (loop ? 'Supported' : 'Unavailable') : missing),
+        this.infoRow('End fade-out', known
+          ? (duration > 2 ? '2 seconds when track loop is off' : 'Unavailable for tracks of 2 seconds or less')
+          : missing),
+        this.infoRow('Seeking', checked ? (seek ? 'Available' : 'Unavailable with current playback settings') : missing),
+        this.infoRow('Loop mode', active ? this.loopStatusLabel() : '')
+      ].join('');
     }
 
     infoRow(key, value) {
@@ -1540,118 +1563,124 @@
       const forceFullIndex = !!(options && options.forceFullIndex);
       const autoPlayback = !!(options && options.autoPlayback);
       const requestToken = Number((options && options.requestToken) || 0);
+      this.cancelPendingPlayback();
+      const catalogSequence = this._nativeCatalogSequence;
+      const isCurrent = () => this._nativeCatalogSequence === catalogSequence;
+      const positionSeconds = Math.max(0, Number(options && options.positionMs) || 0) / 1000;
+      const playbackOptions = { requestToken, positionSeconds, catalogSequence };
       this._nativeAutoRequestToken = requestToken;
-      this.sendNativePrepareState('resolvingTrack', 'Resolving track...', requestToken);
-      console.log('[VGM Native] auto catalog request', wantedPath || '(no path)', title || '(no title)', wantedArchivePath || '(no archive path)', wantedArchiveTrackSuffix || '(no suffix)', forceFullIndex ? 'full-index' : 'default-index');
-      if (!wantedPath && !wantedTitle) return false;
-      let entry = null;
-      for (const candidate of this.entries || []) {
-        const item = candidate && candidate.item;
-        if (!item) continue;
-        if (wantedPath && item.nativePath === wantedPath) {
-          entry = candidate;
-          break;
+      try {
+        this.sendNativePrepareState('resolvingTrack', 'Resolving track...', requestToken);
+        console.log('[VGM Native] auto catalog request', wantedPath || '(no path)', title || '(no title)', wantedArchivePath || '(no archive path)', wantedArchiveTrackSuffix || '(no suffix)', forceFullIndex ? 'full-index' : 'default-index');
+        if (!wantedPath && !wantedTitle) return false;
+        let entry = null;
+        for (const candidate of this.entries || []) {
+          const item = candidate && candidate.item;
+          if (!item) continue;
+          if (wantedPath && item.nativePath === wantedPath) {
+            entry = candidate;
+            break;
+          }
         }
-      }
-      if (!entry && wantedTitle) {
-        entry = (this.entries || []).find((candidate) => candidate && candidate.item && String(candidate.name || '').toLowerCase() === wantedTitle) || null;
-      }
-      if (!entry) {
-        console.warn('[VGM Native] auto catalog item unavailable', wantedPath || '(no path)', title || '(no title)');
-        this.statusEl.textContent = 'Auto item unavailable';
-        return false;
-      }
-      console.log('[VGM Native] auto catalog matched', entry.name, entry.item && entry.item.nativePath ? entry.item.nativePath : '', isArchiveEntry(entry) ? 'archive' : entry.type);
-      if (wantedArchivePath && isArchiveEntry(entry)) {
-        this.suspendPlaybackForNativePrepare();
-        this.selectedId = entry.id;
-        this.expandAncestors(entry);
-        await this.withNativePrepareHeartbeat('preparingArchive', 'Preparing archive...', requestToken, entry, async () => {
-          await this.inspectArchive(entry, { expand: true, force: forceFullIndex, fullIndex: forceFullIndex, keepArchiveFiles: true });
-        });
-        const target = (this.entries || []).find((candidate) => (
-          candidate
-          && candidate.archiveParentId === entry.id
-          && candidate.archivePath === wantedArchivePath
-          && (!wantedArchiveTrackSuffix || candidate.archiveTrackPathSuffix === wantedArchiveTrackSuffix)
-        )) || null;
-        if (!target) {
-          console.warn('[VGM Native] auto archive target unavailable', entry.name, wantedArchivePath, wantedArchiveTrackSuffix || '(no suffix)');
-          this.statusEl.textContent = 'Auto track unavailable';
-          this.renderTree();
+        if (!entry && wantedTitle) {
+          entry = (this.entries || []).find((candidate) => candidate && candidate.item && String(candidate.name || '').toLowerCase() === wantedTitle) || null;
+        }
+        if (!entry) {
+          console.warn('[VGM Native] auto catalog item unavailable', wantedPath || '(no path)', title || '(no title)');
+          this.statusEl.textContent = 'Auto item unavailable';
           return false;
         }
-        console.log('[VGM Native] auto archive target matched', target.name, target.archivePath || '', target.archiveTrackPathSuffix || '');
-        this.expandAncestors(target);
-        this.selectedId = target.id;
-        this.renderTree();
-        this.scrollEntryIntoView(target);
-        if (!await this.playEntry(target, { requestToken })) return true;
-        entry = target;
-      } else if (wantedArchiveTrackSuffix && !wantedArchivePath && entry.inspectable) {
-        this.selectedId = entry.id;
-        this.expandAncestors(entry);
-        this.sendNativePrepareState('resolvingTrack', 'Resolving track...', requestToken, entry);
-        await this.inspectEntry(entry, { expand: true, force: true });
-        const target = (this.entries || []).find((candidate) => (
-          candidate
-          && candidate.parentId === entry.id
-          && candidate.trackPath
-          && candidate.trackPath.endsWith(wantedArchiveTrackSuffix)
-        )) || null;
-        if (!target) {
-          console.warn('[VGM Native] auto inspectable target unavailable', entry.name, wantedArchiveTrackSuffix);
-          this.statusEl.textContent = 'Auto track unavailable';
-          this.renderTree();
-          return false;
-        }
-        console.log('[VGM Native] auto inspectable target matched', target.name, target.trackPath || '', target.archiveTrackPathSuffix || '');
-        this.expandAncestors(target);
-        this.selectedId = target.id;
-        this.renderTree();
-        this.scrollEntryIntoView(target);
-        if (!await this.playEntry(target, { requestToken })) return true;
-        entry = target;
-      } else {
-        if (autoPlayback && isArchiveEntry(entry) && forceFullIndex) {
+        console.log('[VGM Native] auto catalog matched', entry.name, entry.item && entry.item.nativePath ? entry.item.nativePath : '', isArchiveEntry(entry) ? 'archive' : entry.type);
+        if (wantedArchivePath && isArchiveEntry(entry)) {
           this.suspendPlaybackForNativePrepare();
           this.selectedId = entry.id;
           this.expandAncestors(entry);
-          await this.withNativePrepareHeartbeat('preparingArchive', 'Preparing archive...', requestToken, entry, async () => {
-            await this.inspectArchive(entry, { expand: true, force: true, fullIndex: true, keepArchiveFiles: true });
-          });
-          const first = this.firstPlayableInSubtree(entry.id);
-          console.log('[VGM Native] auto archive first playable', first ? first.name : '(none)');
-          if (!first) {
+          this.sendNativePrepareState('preparingArchive', 'Preparing archive...', requestToken, entry);
+          await this.prepareNativeArchive(entry, forceFullIndex, isCurrent);
+          if (!isCurrent()) return false;
+          const target = (this.entries || []).find((candidate) => (
+            candidate
+            && candidate.archiveParentId === entry.id
+            && candidate.archivePath === wantedArchivePath
+            && (!wantedArchiveTrackSuffix || candidate.archiveTrackPathSuffix === wantedArchiveTrackSuffix)
+          )) || null;
+          if (!target) {
+            console.warn('[VGM Native] auto archive target unavailable', entry.name, wantedArchivePath, wantedArchiveTrackSuffix || '(no suffix)');
             this.statusEl.textContent = 'Auto track unavailable';
             this.renderTree();
             return false;
           }
-          this.expandAncestors(first);
-          this.selectedId = first.id;
+          console.log('[VGM Native] auto archive target matched', target.name, target.archivePath || '', target.archiveTrackPathSuffix || '');
+          this.expandAncestors(target);
+          this.selectedId = target.id;
           this.renderTree();
-          this.scrollEntryIntoView(first);
-          if (!await this.playEntry(first, { requestToken })) return true;
-          entry = first;
+          this.scrollEntryIntoView(target);
+          return await this.playEntry(target, playbackOptions);
+        } else if (wantedArchiveTrackSuffix && !wantedArchivePath && entry.inspectable) {
+          this.selectedId = entry.id;
+          this.expandAncestors(entry);
+          this.sendNativePrepareState('resolvingTrack', 'Resolving track...', requestToken, entry);
+          await this.inspectEntry(entry, { expand: true, force: true });
+          if (!isCurrent()) return false;
+          const target = (this.entries || []).find((candidate) => (
+            candidate
+            && candidate.parentId === entry.id
+            && candidate.trackPath
+            && candidate.trackPath.endsWith(wantedArchiveTrackSuffix)
+          )) || null;
+          if (!target) {
+            console.warn('[VGM Native] auto inspectable target unavailable', entry.name, wantedArchiveTrackSuffix);
+            this.statusEl.textContent = 'Auto track unavailable';
+            this.renderTree();
+            return false;
+          }
+          console.log('[VGM Native] auto inspectable target matched', target.name, target.trackPath || '', target.archiveTrackPathSuffix || '');
+          this.expandAncestors(target);
+          this.selectedId = target.id;
+          this.renderTree();
+          this.scrollEntryIntoView(target);
+          return await this.playEntry(target, playbackOptions);
         } else {
-          if (entry.playable) {
-            if (!await this.playEntry(entry, { requestToken })) return true;
+          if (autoPlayback && isArchiveEntry(entry) && forceFullIndex) {
+            this.suspendPlaybackForNativePrepare();
+            this.selectedId = entry.id;
+            this.expandAncestors(entry);
+            this.sendNativePrepareState('preparingArchive', 'Preparing archive...', requestToken, entry);
+            await this.prepareNativeArchive(entry, true, isCurrent);
+            if (!isCurrent()) return false;
+            const first = this.firstPlayableInSubtree(entry.id);
+            console.log('[VGM Native] auto archive first playable', first ? first.name : '(none)');
+            if (!first) {
+              this.statusEl.textContent = 'Auto track unavailable';
+              this.renderTree();
+              return false;
+            }
+            this.expandAncestors(first);
+            this.selectedId = first.id;
+            this.renderTree();
+            this.scrollEntryIntoView(first);
+            return await this.playEntry(first, playbackOptions);
+          } else {
+            if (entry.playable) {
+              return await this.playEntry(entry, playbackOptions);
+            }
+            else await this.openFromOverview(entry);
           }
-          else await this.openFromOverview(entry);
         }
+        return true;
+      } finally {
+        if (isCurrent()) this._nativeAutoRequestToken = 0;
       }
-      const positionMs = Math.max(0, Number(options && options.positionMs) || 0);
-      if (positionMs > 0) {
-        setTimeout(() => {
-          if (this.playingEntry && this.playingEntry.id === entry.id) this.seekTo(positionMs / 1000);
-          if (this.player && this.player.context && this.player.context.state === 'suspended') {
-            this.player.context.resume().catch(() => {});
-          }
-        }, 250);
-      } else if (this.player && this.player.context && this.player.context.state === 'suspended') {
-        this.player.context.resume().catch(() => {});
+    }
+
+    async prepareNativeArchive(entry, fullIndex, isCurrent) {
+      if (this._scanningArchives) this.cancelScanAllArchives();
+      while (isCurrent() && (entry.archiveInspecting || this._scanningArchives)) {
+        await new Promise(resolve => setTimeout(resolve, 100));
       }
-      return true;
+      if (isCurrent()) {
+        await this.inspectArchive(entry, { expand: true, force: fullIndex, fullIndex, keepArchiveFiles: true });
+      }
     }
 
     suspendPlaybackForNativePrepare() {
@@ -1867,14 +1896,34 @@
     async playEntry(entry, options = {}) {
       if (!entry || !entry.item || !entry.item.url) return;
       const nativeRequestToken = Number((options && options.requestToken) || 0);
-      if (nativeRequestToken) this._nativePlayingRequestToken = nativeRequestToken;
+      if (options.catalogSequence != null && options.catalogSequence !== this._nativeCatalogSequence) return false;
+      if (options.catalogSequence == null) {
+        if (window.VGMPLAY_ANDROID_PLAYER) window.__vgmPlaybackRequest = 0;
+        this.cancelPendingPlayback();
+        this.sendNativePrepareState('localSelection');
+      }
+      const seq = ++this._playSequence;
+      this._nativePlayingRequestToken = nativeRequestToken;
       
       if (this._scanningArchives) {
-        this.statusEl.textContent = 'Cannot play during scan';
-        return;
+        // Manual and automatic scans must yield to playback (including Auto).
+        this.cancelScanAllArchives();
+        const deadline = Date.now() + 30000;
+        while (this._playSequence === seq && this._scanningArchives && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        if (this._playSequence !== seq) return false;
+        if (this._scanningArchives) {
+          const message = 'Archive scan is still busy; retry playback';
+          this.statusEl.textContent = message;
+          this.sendNativePrepareState('failed', message, nativeRequestToken, entry);
+          return false;
+        }
       }
       
-      if (!await this.waitForNativePlayerApi(12000)) {
+      const playerReady = await this.waitForNativePlayerApi(12000);
+      if (this._playSequence !== seq) return false;
+      if (!playerReady) {
         const message = 'Player not ready - try again';
         this.statusEl.textContent = message;
         this._nativeMediaErrorMessage = message;
@@ -1888,10 +1937,10 @@
           this.statusEl.textContent = 'Waiting for extraction...';
           this.selectedId = entry.id;
           this.renderTree();
-          while (parent && parent.archiveInspecting && this._playSequence !== 0) {
+          while (parent && parent.archiveInspecting && this._playSequence === seq) {
             await this.yieldToUI();
           }
-          if (this._playSequence === 0) return;
+          if (this._playSequence !== seq) return;
           this.statusEl.textContent = 'Loading';
         }
       }
@@ -1914,13 +1963,13 @@
       this.syncMobilePlayerPanel();
       this.renderTree();
 
-      this._playSequence = (this._playSequence || 0) + 1;
-      const seq = this._playSequence;
       this._loadingTrack = true;
       const stepTimeoutMs = this.nativePlaybackStepTimeout(entry, nativeRequestToken);
 
       try {
-        this.scheduleNativePrepareState('preparingAudio', 'Preparing audio...', nativeRequestToken, entry, seq, nativeRequestToken ? 1200 : 1500);
+        const loadingArchive = !!entry.archiveParentId;
+        this.scheduleNativePrepareState(loadingArchive ? 'preparingArchive' : 'preparingAudio',
+          loadingArchive ? 'Preparing archive...' : 'Preparing audio...', nativeRequestToken, entry, seq, nativeRequestToken ? 1200 : 1500);
         console.log('[VGM Native] play entry', entry.name, entry.item.url);
         const initialReady = await this.withTimeout(this.primeAudioEngine(), stepTimeoutMs, 'Timed out starting audio engine');
         console.log('[VGM Native] audio engine ready', !!initialReady);
@@ -1965,7 +2014,10 @@
         this.clearScheduledNativePrepareState();
         if (nativeRequestToken) this.sendNativePrepareState('startingAudio', 'Starting playback...', nativeRequestToken, entry);
         console.log('[VGM Native] playFileFromFS start', playPath);
-        await this.withTimeout(this.player.playFileFromFS(false, playPath, 1, 0), stepTimeoutMs, 'Timed out starting playback');
+        await this.withTimeout(this.player.playFileFromFS(false, playPath, 1, 0, {
+          positionSeconds: options.positionSeconds,
+          isCurrent: () => this._playSequence === seq
+        }), stepTimeoutMs, 'Timed out starting playback');
         console.log('[VGM Native] playFileFromFS done', 'isVGMPlaying=' + !!this.player.isVGMPlaying, 'paused=' + !!this.player.isPlaybackPaused, 'length=' + (this.player.trackLengthSeconds || 0));
         if (this._playSequence !== seq) return;
         await this.ensureAndroidAudioOutput();
@@ -1979,7 +2031,12 @@
         this._lastPlaybackResourceError = '';
         this._nativeEndedKey = '';
         this.stabilizeNativeVolume(900);
-        entry.metadata = { ...(entry.metadata || {}), loop: this.loopStatusLabel() };
+        entry.audioCapabilities = {
+          duration: this.player.getSeekDuration(),
+          loop: !!this.player.currentTrackSupportsLoop,
+          seek: this.player.canSeek()
+        };
+        this._loadingTrack = false;
         this.showInfo(entry);
         this.statusEl.textContent = 'Playing';
         this.playBtn.textContent = 'II';
@@ -1990,7 +2047,8 @@
         return true;
       } catch (e) {
         if (this._playSequence !== seq) return;
-        this.clearScheduledNativePrepareState();
+        // A timed-out load may still be waiting for the shared engine lock.
+        this.cancelPendingPlayback();
         console.error('[VGM Native] Failed to play local entry', e);
         this._manualStopRequested = true;
         if (this.player && this.player.stop) this.player.stop();
@@ -2050,32 +2108,12 @@
     }
 
     async ensureAndroidAudioOutput() {
-      if (!window.VGMPLAY_ANDROID_PLAYER || !this.player) return;
       const p = this.player;
+      if (!window.VGMPLAY_ANDROID_PLAYER || !p || !p.isVGMPlaying || p.isPlaybackPaused) return;
       try {
         if (p.context && p.context.state === 'suspended') await p.context.resume();
       } catch (e) {
         console.warn('[VGM Native] Android AudioContext resume failed', e);
-      }
-      try {
-        if (p.workletNode && p.workletNode.port) p.workletNode.port.postMessage({ type: 'start' });
-      } catch (e) {}
-      try {
-        if (!p.generatingAudio && p._pumpBuffers) {
-          p._pumpBuffers();
-          p.generatingAudio = true;
-        }
-      } catch (e) {
-        console.warn('[VGM Native] Android audio pump failed', e);
-      }
-      for (let i = 0; i < 6; i++) {
-        setTimeout(() => {
-          try {
-            if (p.context && p.context.state === 'suspended') p.context.resume().catch(() => {});
-            if (p.workletNode && p.workletNode.port) p.workletNode.port.postMessage({ type: 'start' });
-            if (p._pumpBuffers) p._pumpBuffers();
-          } catch (e) {}
-        }, 150 + i * 250);
       }
     }
 
@@ -2316,17 +2354,32 @@
       }
     }
 
+    archiveNeedsBulkScan(entry) {
+      return isArchiveEntry(entry) && !entry.hidden && !entry.archiveInspecting && !entry.archiveInspected
+        && (entry.item?.sizeBytes || 0) <= 200 * 1024 * 1024;
+    }
+
+    pendingArchiveScans(entries = this.entries) {
+      return entries.filter(entry => this.archiveNeedsBulkScan(entry));
+    }
+
+    updateArchiveScanButton() {
+      if (!this.scanArchivesBtn) return;
+      const count = this.pendingArchiveScans().length;
+      this.scanArchivesBtn.disabled = !this._scanningArchives && count === 0;
+      this.scanArchivesBtn.textContent = this._scanningArchives ? 'Cancel scan' : 'Scan Archives';
+      this.scanArchivesBtn.title = this._scanningArchives ? 'Cancel archive scan'
+        : count ? `Scan ${count} unindexed archive(s)` : 'No unindexed archives for bulk scan. Open archives above 200 MB individually.';
+    }
+
     async scanAllArchives(options = {}) {
-      if (this._scanningArchives && !options.force) return;
-      const archives = Array.isArray(options.archives)
-        ? options.archives.filter((entry) => isArchiveEntry(entry) && !entry.hidden)
-        : this.entries.filter((entry) => isArchiveEntry(entry) && !entry.hidden);
+      if (this._scanningArchives) return;
+      const archives = this.pendingArchiveScans(options.archives);
       if (!archives.length) {
-        this.statusEl.textContent = 'No archives';
+        this.statusEl.textContent = 'No unindexed archives eligible for bulk scanning';
         return;
       }
       
-      const forceResume = options.force;
       const workerCount = options.workerCount || this.quickScanWorkerCount(archives.length);
       
       this._scanningArchives = true;
@@ -2338,17 +2391,12 @@
       }
       this.showQuickScanPopup(workerCount);
       
-      if (this.scanArchivesBtn) {
-        this.scanArchivesBtn.disabled = false;
-        this.scanArchivesBtn.textContent = 'Cancel';
-      }
-      
+      this.updateArchiveScanButton();
+
       let scanned = 0;
-      let skipped = 0;
       let nextIndex = 0;
       let completed = 0;
-      const skippedLargeArchives = [];
-      
+
       const updateStatus = (current, total, msg) => {
         this.statusEl.textContent = msg || `Scanning ${current}/${total}`;
       };
@@ -2360,23 +2408,7 @@
             if (i >= archives.length) break;
             const entry = archives[i];
             const entrySize = entry.item?.sizeBytes || 0;
-            const isLargeArchive = entrySize > 200 * 1024 * 1024;
-            if (isLargeArchive) {
-              skippedLargeArchives.push({ name: entry.name, size: entrySize });
-              skipped++;
-              completed++;
-              updateStatus(completed, archives.length, `Skipping large archive: ${entry.name}`);
-              await this.yieldToUI();
-              continue;
-            }
-
-            const hasCacheEntry = this.archiveMetaCache.packsBySha && this.archiveMetaCache.packsBySha[entry.archiveSha || entry.metadata?.sha256];
-            if ((entry.archiveInspected && entry.archiveVerified && !entry.archiveLightIndex) || (hasCacheEntry && !forceResume)) {
-              skipped++;
-              completed++;
-              updateStatus(completed, archives.length);
-              continue;
-            }
+            if (!this.archiveNeedsBulkScan(entry)) continue;
 
             entry.metadata = { ...(entry.metadata || {}), status: `Quick scanning archive ${i + 1} of ${archives.length}` };
             updateStatus(completed + 1, archives.length, `Quick scanning ${completed + 1}/${archives.length} (${workerCount} workers)`);
@@ -2389,7 +2421,7 @@
             try {
               const isVeryLarge = entrySize > 100 * 1024 * 1024;
               await this.inspectArchive(entry, { expand: false, force: false, fullIndex: !isVeryLarge });
-              scanned++;
+              if (entry.archiveInspected) scanned++;
             } catch (e) {
               console.warn('[VGM Native] Scan all archives skipped failed archive', entry && entry.name, e);
             } finally {
@@ -2403,23 +2435,13 @@
 
         await Promise.all(Array.from({ length: workerCount }, (_, index) => scanWorker(index)));
         
-        if (this._scanCancelled) {
-          this.statusEl.textContent = `Scan cancelled - scanned ${scanned}, skipped ${skipped}`;
-        } else {
-          this.statusEl.textContent = scanned ? `Scanned ${scanned}` : `Archives ready`;
-          if (skipped && scanned) this.statusEl.textContent = `Scanned ${scanned}, skipped ${skipped}`;
-        }
-        if (skippedLargeArchives.length > 0) {
-          this.showSkippedArchivesPopup(skippedLargeArchives);
-        }
+        this.statusEl.textContent = this._scanCancelled
+          ? `Scan cancelled - scanned ${scanned}`
+          : `Scanned ${scanned} of ${archives.length} archives`;
       } finally {
         this.flushArchiveMetaCache();
         this._scanningArchives = false;
         this._scanCancelled = false;
-        if (this.scanArchivesBtn) {
-          this.scanArchivesBtn.disabled = false;
-          this.scanArchivesBtn.textContent = 'Scan Archives';
-        }
         this.renderTree();
       }
     }
@@ -4088,7 +4110,11 @@
     }
 
     togglePlay() {
-      if (!this.playingEntry) {
+      if (this._nativeAutoRequestToken || this._loadingTrack) {
+        this.pauseCurrent();
+        return;
+      }
+      if (!this.playingEntry || !this.player || !this.player.isVGMPlaying) {
         this.playCurrentOrSelected();
         return;
       }
@@ -4105,16 +4131,21 @@
         this.playBtn.textContent = '▶';
         this.playBtn.classList.remove('active');
       }
-      this.sendNativeMediaState({ force: true });
+      this.sendNativeMediaState({ force: true, userTransport: true });
     }
 
     async playCurrentOrSelected() {
+      if (this._nativeAutoRequestToken || this._loadingTrack) return;
+      if (this.player && this.player.isVGMPlaying && !this.player.isPlaybackPaused) {
+        this.sendNativeMediaState({ force: true });
+        return;
+      }
       const entry = this.playingEntry || (this.selectedId && this.byId.get(this.selectedId));
       if (!entry) {
         await this.playLastTrackState();
         return;
       }
-      if (this.playingEntry && this.player && this.player.isPlaybackPaused) {
+      if (this.playingEntry && this.player && this.player.isVGMPlaying && this.player.isPlaybackPaused) {
         this._manualStopRequested = false;
         this._nativeMediaErrorMessage = '';
         this.player.play();
@@ -4133,6 +4164,10 @@
     }
 
     pauseCurrent() {
+      if (this._nativeAutoRequestToken || this._loadingTrack) {
+        this.stop();
+        return;
+      }
       if (!this.playingEntry || !this.player || this.player.isPlaybackPaused) return;
       this.player.pause();
       this.statusEl.textContent = 'Paused';
@@ -4141,7 +4176,19 @@
       this.sendNativeMediaState({ force: true });
     }
 
-    stop() {
+    cancelPendingPlayback() {
+      this._playSequence++;
+      this._nativeCatalogSequence++;
+      this._nativeAutoRequestToken = 0;
+      this._loadingTrack = false;
+      this.clearScheduledNativePrepareState();
+    }
+
+    stop({ publish = true } = {}) {
+      const requestToken = this._nativeAutoRequestToken || this._nativePlayingRequestToken;
+      if (window.VGMPLAY_ANDROID_PLAYER) window.__vgmPlaybackRequest = 0;
+      this.cancelPendingPlayback();
+      clearInterval(this.progressTimer);
       this._manualStopRequested = true;
       this._nativeMediaErrorMessage = '';
       if (this.player && this.player.stop) this.player.stop();
@@ -4150,7 +4197,7 @@
       this.playBtn.classList.remove('active');
       this.fakeProgress = 0;
       this.updateProgress();
-      this.sendNativeMediaState({ force: true, stopped: true });
+      if (publish) this.sendNativeMediaState({ force: true, stopped: true, requestToken, userTransport: true });
     }
 
     startFakeProgress() {
@@ -4185,18 +4232,8 @@
     updateProgress() {
       const p = this.player;
       const total = p && p.trackLengthSeconds ? p.trackLengthSeconds : 0;
-      let current = 0;
+      let current = this.currentPlaybackSeconds();
       const isTrackLooping = !!(p && p.loopMode === 1);
-      if (!isTrackLooping && p && p.visualSamplePosition && p.sampleRate) {
-        current = p.visualSamplePosition / p.sampleRate;
-      } else if (p && p.context && !p.isPlaybackPaused && p.playbackStartTime) {
-        const elapsed = p.context.currentTime - p.playbackStartTime;
-        current = p.startSample && p.sampleRate ? (p.startSample / p.sampleRate) + elapsed : elapsed;
-      } else if (p && p.visualSamplePosition && p.sampleRate) {
-        current = p.visualSamplePosition / p.sampleRate;
-      } else {
-        current = this.fakeProgress;
-      }
       if (!isTrackLooping && current > total && total > 0) current = total;
       this.timeTotalEl.textContent = total ? this.formatTime(total) : '0:00';
       this.timeCurrentEl.textContent = this.formatTime(current);
@@ -4216,9 +4253,9 @@
         this.fakeProgress = current;
       }
       if (this.progressTrackEl) {
-        this.progressTrackEl.classList.toggle('disabled', !!(p && p.loopMode === 1));
+        this.progressTrackEl.classList.toggle('disabled', !(p && p.canSeek && p.canSeek()));
       }
-      if (window.VGMPLAY_ANDROID_PLAYER && this.playingEntry) {
+      if (window.VGMPLAY_ANDROID_PLAYER && this.playingEntry && !this._manualStopRequested) {
         const now = Date.now();
         if (!this._lastAndroidProgressStateAt || now - this._lastAndroidProgressStateAt > 5000) {
           this._lastAndroidProgressStateAt = now;
@@ -4258,7 +4295,7 @@
         this.mobileRandomBtn.title = randomTitle;
       }
       if (this.mobileLoopBtn) this.mobileLoopBtn.classList.toggle('active', p.loopMode === 1);
-      if (this.progressTrackEl) this.progressTrackEl.classList.toggle('disabled', p.loopMode === 1);
+      if (this.progressTrackEl) this.progressTrackEl.classList.toggle('disabled', !(p.canSeek && p.canSeek()));
       this.syncMobilePlayerPanel();
       this.sendNativeMediaState();
     }
@@ -4310,22 +4347,22 @@
       return displayName;
     }
 
-    flattenPlayableTree(parentId = 'root') {
-      const list = this.visibleChildren(parentId);
+    flattenPlayableTree(parentId = 'root', options) {
+      const list = this.visibleChildren(parentId, options);
       let result = [];
       for (const entry of list) {
         if (entry.playable) {
           result.push(entry);
         }
         if (this.hasChildren(entry)) {
-          result = result.concat(this.flattenPlayableTree(entry.id));
+          result = result.concat(this.flattenPlayableTree(entry.id, options));
         }
       }
       return result;
     }
 
-    playableEntries() {
-      return this.flattenPlayableTree('root');
+    playableEntries(options) {
+      return this.flattenPlayableTree('root', options);
     }
 
     playAdjacentEntry(direction) {
@@ -4430,37 +4467,16 @@
 
     seekTo(seconds) {
       const p = this.player;
-      if (!p || !p.SeekVGM || !p.sampleRate || !p.trackLengthSeconds) return;
-      if (p.loopMode === 1 || (p.IsVGMStream && p.IsVGMStream && p.IsVGMStream())) return;
+      if (!p || !p.seekTo) return false;
       try {
-        const targetSeconds = Math.max(0, Math.min(Number(seconds) || 0, p.trackLengthSeconds || 0));
-        const seekSecond = Math.floor(targetSeconds);
-        const seekMS = Math.round((targetSeconds - seekSecond) * 1000);
-        p.SeekVGM(seekSecond, seekMS);
-        p.samplesGenerated = targetSeconds * p.sampleRate;
-        p.visualSamplePosition = targetSeconds * p.sampleRate;
-        p.startSample = p.visualSamplePosition;
-        p.playbackStartTime = p.context ? p.context.currentTime : 0;
-        p.emulatorFinished = false;
-        p.isFadingOut = false;
-        if (p.masterGain && p.context) {
-          const now = p.context.currentTime;
-          const gain = Math.max(0, Math.min(1, ((this.config && this.config.volume != null ? Number(this.config.volume) : 80) || 0) / 100));
-          p.masterGain.gain.cancelScheduledValues(now);
-          p.masterGain.gain.setValueAtTime(gain, now);
-        }
-        this.stabilizeNativeVolume(500);
-        this.ensureAndroidAudioOutput();
-        setTimeout(() => {
-          if (this.player === p) {
-            this.stabilizeNativeVolume(300);
-            this.updateProgress();
-            this.sendNativeMediaState({ force: true });
-          }
-        }, 120);
+        if (!p.seekTo(seconds)) return false;
         this.updateProgress();
         this.sendNativeMediaState({ force: true });
-      } catch (e) {}
+        return true;
+      } catch (error) {
+        console.error('[VGM Native] Seek failed:', error);
+        return false;
+      }
     }
 
     formatTime(seconds) {

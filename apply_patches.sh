@@ -44,5 +44,6 @@ apply_patch "libkss" "libkss.patch" "--ignore-whitespace"
 apply_patch "lazyusf" "lazyusf.patch"
 apply_patch "monkeys-audio" "monkeys-audio.patch"
 apply_patch "vgmstream" "vgmstream-emscripten.patch"
+apply_patch "adlmidi" "adlmidi-cstdlib.patch" || exit 1
 
 echo "--- Patching Complete ---"

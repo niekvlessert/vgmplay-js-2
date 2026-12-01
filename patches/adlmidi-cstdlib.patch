@@ -1,0 +1,11 @@
+diff --git a/src/midi_sequencer_impl.hpp b/src/midi_sequencer_impl.hpp
+--- a/src/midi_sequencer_impl.hpp
++++ b/src/midi_sequencer_impl.hpp
+@@ -25,6 +25,7 @@
+ #include "midi_sequencer.hpp"
+ #include <stdio.h>
+ #include <memory>
++#include <cstdlib>
+ #include <cstring>
+ #include <cerrno>
+ #include <iterator>  // std::back_inserter

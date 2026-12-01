@@ -47,6 +47,7 @@
     "nativeSaveLastTrack",
     "nativeLibraryCommand",
     "nativeMediaState",
+    "nativePlaybackQueue",
     "nativeMediaPrepareState",
     "nativeForceAudioFocus",
     "nativeOpenFolder",

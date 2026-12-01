@@ -1,13 +1,19 @@
 package com.vgmplay.nativeplayer;
 
 import android.annotation.SuppressLint;
+import android.app.Activity;
 import android.content.Context;
+import android.content.MutableContextWrapper;
+import android.view.ViewGroup;
+import android.graphics.Color;
 import android.content.SharedPreferences;
 import android.content.res.AssetFileDescriptor;
 import android.content.res.AssetManager;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.DocumentsContract;
 import android.util.Base64;
 import android.util.Log;
 import android.webkit.ConsoleMessage;
@@ -41,10 +47,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 final class AndroidPlaybackEngineHost {
     interface Callback {
-        void onMediaState(JSONObject payload);
+        void onMediaState(JSONObject payload, long receivedAtMs);
         void onPrepareState(JSONObject payload);
         void onLog(String level, String message);
         void onRequestAudioRouteRefresh();
+        void onPlaybackQueue(JSONObject payload);
+        void onLibraryChanged();
+        void onOpenFolder();
     }
 
     private static final String TAG = "VGMEngineHost";
@@ -62,46 +71,56 @@ final class AndroidPlaybackEngineHost {
     private final AtomicInteger nextFileId = new AtomicInteger(1);
 
     private WebView webView;
+    private MutableContextWrapper viewContext;
     private WebViewAssetLoader assetLoader;
+    private boolean destroyed;
     private boolean pageReady;
+    private long requestedPlaybackToken;
     private boolean libraryLoaded;
 
     AndroidPlaybackEngineHost(Context context, SharedPreferences prefs, Callback callback) {
-        this.context = context;
+        this.context = context.getApplicationContext();
         this.prefs = prefs;
         this.callback = callback;
     }
 
     void playNativePath(String nativePath, String title, String archivePath, String archiveTrackPathSuffix, long positionMs, long requestToken) {
+        requestedPlaybackToken = requestToken;
         ensureReady(() -> {
-            JSONObject payload = buildLibraryPayload();
-            loadNativeLibraryPayload(payload);
+            if (requestedPlaybackToken != requestToken) return;
             String script = "(function(nativePath,title,positionMs,archivePath,archiveTrackPathSuffix,requestToken){"
-                + "var attempts=0;"
+                + "window.__vgmPlaybackRequest=requestToken;"
+                + "function fail(message){"
+                + "if(window.__vgmPlaybackRequest!==requestToken)return;"
+                + "window.webkit.messageHandlers.nativeMediaPrepareState.postMessage({stage:'failed',message:message,requestToken:requestToken});"
+                + "}"
+                + "var deadline=performance.now()+12000;"
                 + "function play(){"
+                + "if(window.__vgmPlaybackRequest!==requestToken)return;"
                 + "var app=window.__vgmNativeLibraryApp;"
-                + "if(app&&app.playNativeCatalogItem){"
-                + "Promise.resolve(app.playNativeCatalogItem(nativePath,title,{positionMs:positionMs,archivePath:archivePath,archiveTrackPathSuffix:archiveTrackPathSuffix,forceFullIndex:true,autoPlayback:true,requestToken:requestToken})).then(function(ok){"
-                + "if(ok){if(app.ensureAndroidAudioOutput)setTimeout(function(){app.ensureAndroidAudioOutput();},150);return;}"
-                + "if(++attempts<120)setTimeout(play,100);"
-                + "}).catch(function(err){console.error('[VGM Service] Auto play failed',err&&err.message?err.message:String(err));if(++attempts<120)setTimeout(play,100);});"
-                + "return;"
+                + "if(!app||!app.entries.length){"
+                + "if(performance.now()<deadline)setTimeout(play,100);else fail('Library not ready');return;"
                 + "}"
-                + "if(++attempts<120)setTimeout(play,100);"
-                + "}"
-                + "play();"
+                + "Promise.resolve(app.playNativeCatalogItem(nativePath,title,{positionMs:positionMs,archivePath:archivePath,archiveTrackPathSuffix:archiveTrackPathSuffix,autoPlayback:true,requestToken:requestToken}))"
+                + ".then(function(ok){if(!ok)fail('Track could not be prepared');})"
+                + ".catch(function(err){fail(err&&err.message?err.message:String(err));});"
+                + "}play();"
                 + "})(" + JSONObject.quote(nativePath == null ? "" : nativePath)
                 + "," + JSONObject.quote(title == null ? "" : title)
                 + "," + Math.max(0, positionMs)
                 + "," + JSONObject.quote(archivePath == null ? "" : archivePath)
                 + "," + JSONObject.quote(archiveTrackPathSuffix == null ? "" : archiveTrackPathSuffix)
-                + "," + Math.max(0, requestToken)
-                + ");";
+                + "," + requestToken + ");";
             evaluate(script);
         });
     }
 
+    void invalidatePlaybackRequest() {
+        requestedPlaybackToken = 0;
+    }
+
     void sendAction(String action) {
+        if ("stop".equals(action) || "cancel".equals(action)) invalidatePlaybackRequest();
         ensureReady(() -> {
             String script = "(function(action){"
                 + "var attempts=0;"
@@ -116,7 +135,7 @@ final class AndroidPlaybackEngineHost {
                 + "else if(action==='ensureAudio')app.ensureAndroidAudioOutput();"
                 + "else if(action==='loop')app.toggleLoop();"
                 + "else if(action==='random')app.toggleRandom();"
-                + "else if(action==='stop')app.stop();"
+                + "else if(action==='stop'||action==='cancel'){window.__vgmPlaybackRequest=0;app.stop({publish:action==='stop'});}"
                 + "}"
                 + "run();"
                 + "})(" + JSONObject.quote(action == null ? "" : action) + ");";
@@ -137,8 +156,12 @@ final class AndroidPlaybackEngineHost {
     }
 
     void destroy() {
+        destroyed = true;
+        mainHandler.removeCallbacksAndMessages(null);
         mainHandler.post(() -> {
             if (webView != null) {
+                if (webView.getParent() instanceof ViewGroup) ((ViewGroup) webView.getParent()).removeView(webView);
+                viewContext.setBaseContext(context);
                 webView.destroy();
                 webView = null;
             }
@@ -149,6 +172,7 @@ final class AndroidPlaybackEngineHost {
 
     private void ensureReady(Runnable afterReady) {
         mainHandler.post(() -> {
+            if (destroyed) return;
             if (webView == null) initWebView();
             if (pageReady) {
                 afterReady.run();
@@ -165,7 +189,10 @@ final class AndroidPlaybackEngineHost {
             .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(context))
             .addPathHandler("/file/", new SafFileHandler())
             .build();
-        webView = new WebView(context);
+        viewContext = new MutableContextWrapper(context);
+        webView = new WebView(viewContext);
+        webView.setBackgroundColor(Color.rgb(26, 27, 38));
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -206,9 +233,134 @@ final class AndroidPlaybackEngineHost {
         webView.loadUrl(ASSET_BASE + "native-index.html?v=" + System.currentTimeMillis());
     }
 
+    WebView attach(Activity activity) {
+        if (webView == null) initWebView();
+        if (webView.getParent() instanceof ViewGroup) ((ViewGroup) webView.getParent()).removeView(webView);
+        viewContext.setBaseContext(activity);
+        return webView;
+    }
+
+    void detach(Activity activity) {
+        if (viewContext == null || viewContext.getBaseContext() != activity) return;
+        if (webView.getParent() instanceof ViewGroup) ((ViewGroup) webView.getParent()).removeView(webView);
+        webView.setOnApplyWindowInsetsListener(null);
+        viewContext.setBaseContext(context);
+    }
+
+    void refreshLibrary() {
+        ensureReady(() -> {
+            loadNativeLibraryPayload(buildLibraryPayload());
+            if (callback != null) callback.onLibraryChanged();
+        });
+    }
+
     private void evaluate(String script) {
         if (webView == null) return;
         webView.evaluateJavascript(script, null);
+    }
+
+    private void handleLibraryCommand(JSONObject payload) {
+        String command = payload.optString("command", "");
+        if ("setIncludedVisible".equals(command)) {
+            prefs.edit().putBoolean(AndroidLibraryCatalog.PREF_SHOW_INCLUDED_MUSIC, payload.optBoolean("visible", true)).apply();
+            refreshLibrary();
+        } else if ("deleteIncludedMusic".equals(command)) {
+            prefs.edit()
+                .putBoolean(AndroidLibraryCatalog.PREF_INCLUDED_MUSIC_DELETED, true)
+                .putBoolean(AndroidLibraryCatalog.PREF_SHOW_INCLUDED_MUSIC, false)
+                .apply();
+            pruneMetadataForPrefix(INCLUDED_LABEL + "/");
+            pruneMetadataForKeyPrefix("Bundled Music|");
+            pruneMetadataForKeyPrefix("apk://assets/dist|");
+            refreshLibrary();
+        } else if ("setFolderVisible".equals(command)) {
+            updateLibraryFolder(payload.optString("uri", ""), "", payload.optBoolean("visible", true), false);
+            refreshLibrary();
+        } else if ("deleteFolder".equals(command)) {
+            updateLibraryFolder(payload.optString("uri", ""), payload.optString("prefix", ""), false, true);
+            refreshLibrary();
+        }
+    }
+
+    private void updateLibraryFolder(String uriText, String prefix, boolean visible, boolean remove) {
+        JSONArray dirs = loadLibraryDirs();
+        JSONArray next = new JSONArray();
+        for (int i = 0; i < dirs.length(); i++) {
+            JSONObject dir = dirs.optJSONObject(i);
+            if (dir == null) continue;
+            if (uriText.equals(dir.optString("uri", ""))) {
+                if (remove) {
+                    String deletePrefix = safeLibraryName(prefix, dir.optString("prefix", ""));
+                    pruneMetadataForPrefix(safeLibraryName(deletePrefix, safeLibraryName(dir.optString("name", ""), "Android Music")) + "/");
+                    pruneMetadataForKeyPrefix(safeLibraryName(dir.optString("name", ""), "Android Music") + "|");
+                    continue;
+                }
+                try {
+                    dir.put("enabled", visible);
+                } catch (JSONException err) {
+                    Log.w(TAG, "Could not update library folder visibility", err);
+                }
+            }
+            next.put(dir);
+        }
+        saveLibraryDirs(next);
+    }
+
+    private void pruneMetadataForPrefix(String prefix) {
+        pruneMetadataForKeyPrefix(COMBINED_ROOT_PATH + "|" + prefix);
+        pruneMetadataForKeyPrefix(COMBINED_ROOT_NAME + "|" + prefix);
+    }
+
+    private void pruneMetadataForKeyPrefix(String keyPrefix) {
+        pruneArchiveMetaForPrefix(keyPrefix);
+        pruneTrackMetaForPrefix(keyPrefix);
+    }
+
+    private void pruneArchiveMetaForPrefix(String keyPrefix) {
+        JSONObject archiveMeta = parseObjectPref("archiveMeta");
+        JSONObject quick = archiveMeta.optJSONObject("quick");
+        JSONObject packs = archiveMeta.optJSONObject("packsBySha");
+        if (quick == null || packs == null) return;
+        JSONArray names = quick.names();
+        if (names == null) return;
+        for (int i = 0; i < names.length(); i++) {
+            String key = names.optString(i, "");
+            if (key.startsWith(keyPrefix)) quick.remove(key);
+        }
+        JSONArray packNames = packs.names();
+        if (packNames != null) {
+            for (int i = 0; i < packNames.length(); i++) {
+                String sha = packNames.optString(i, "");
+                if (!quickReferencesSha(quick, sha)) packs.remove(sha);
+            }
+        }
+        prefs.edit().putString("archiveMeta", archiveMeta.toString()).apply();
+    }
+
+    private boolean quickReferencesSha(JSONObject quick, String sha) {
+        JSONArray names = quick.names();
+        if (names == null) return false;
+        for (int i = 0; i < names.length(); i++) {
+            if (sha.equals(quick.optString(names.optString(i, ""), ""))) return true;
+        }
+        return false;
+    }
+
+    private void pruneTrackMetaForPrefix(String keyPrefix) {
+        JSONObject trackMeta = parseObjectPref("trackMeta");
+        JSONObject tracks = trackMeta.optJSONObject("tracks");
+        if (tracks == null) return;
+        JSONArray names = tracks.names();
+        if (names == null) return;
+        for (int i = 0; i < names.length(); i++) {
+            String key = names.optString(i, "");
+            if (key.startsWith(keyPrefix)) tracks.remove(key);
+        }
+        prefs.edit().putString("trackMeta", trackMeta.toString()).apply();
+    }
+
+    private void saveLibraryDirs(JSONArray dirs) {
+        prefs.edit().putString(AndroidLibraryCatalog.PREF_LIBRARY_DIRS, dirs.toString()).apply();
     }
 
     private JSONObject buildLibraryPayload() {
@@ -290,6 +442,16 @@ final class AndroidPlaybackEngineHost {
                 JSONObject out = new JSONObject();
                 out.put("uri", dir.optString("uri", ""));
                 out.put("name", name);
+                if ("com.android.externalstorage.documents".equals(uri.getAuthority()) && DocumentsContract.isTreeUri(uri)) {
+                    String documentId = DocumentsContract.getTreeDocumentId(uri);
+                    int separator = documentId.indexOf(':');
+                    if (separator >= 0) {
+                        String volume = documentId.substring(0, separator);
+                        String location = "primary".equals(volume) ? "Internal storage" : volume;
+                        String path = documentId.substring(separator + 1);
+                        out.put("location", path.isEmpty() ? location : location + " / " + path);
+                    }
+                }
                 out.put("prefix", safeLibraryName(dir.optString("prefix", ""), name));
                 out.put("enabled", dir.optBoolean("enabled", true));
                 out.put("readable", readable);
@@ -423,17 +585,7 @@ final class AndroidPlaybackEngineHost {
     }
 
     private boolean isPlayable(String ext) {
-        return ext.equals("vgm") || ext.equals("vgz") || ext.equals("nsf") || ext.equals("nsfe")
-            || ext.equals("spc") || ext.equals("gym") || ext.equals("sid") || ext.equals("psid")
-            || ext.equals("rsid") || ext.equals("kss") || ext.equals("hes")
-            || ext.equals("ssf") || ext.equals("minissf") || ext.equals("psf") || ext.equals("psf2")
-            || ext.equals("usf") || ext.equals("miniusf") || ext.equals("gsf") || ext.equals("minigsf")
-            || ext.equals("2sf") || ext.equals("mini2sf") || ext.equals("dsf") || ext.equals("minidsf")
-            || ext.equals("qsf") || ext.equals("miniqsf") || ext.equals("xm") || ext.equals("mod")
-            || ext.equals("s3m") || ext.equals("it") || ext.equals("mptm") || ext.equals("lmp")
-            || ext.equals("sap") || ext.equals("ay") || ext.equals("gbs") || ext.equals("flac")
-            || ext.equals("ape") || ext.equals("mid") || ext.equals("midi") || ext.equals("mwm")
-            || ext.equals("mgs");
+        return AndroidLibraryCatalog.isPlayable(ext);
     }
 
     private String extensionOf(String name) {
@@ -591,14 +743,19 @@ final class AndroidPlaybackEngineHost {
                     writeLastTrackState(payload);
                 } else if ("nativeSaveArchiveImage".equals(name)) {
                     saveArchiveImage(payload);
+                } else if ("nativeLibraryCommand".equals(name)) {
+                    mainHandler.post(() -> handleLibraryCommand(payload));
+                } else if ("nativePlaybackQueue".equals(name)) {
+                    if (callback != null) mainHandler.post(() -> callback.onPlaybackQueue(payload));
                 } else if ("nativeMediaState".equals(name)) {
-                    if (callback != null) callback.onMediaState(payload);
+                    long receivedAtMs = SystemClock.elapsedRealtime();
+                    if (callback != null) mainHandler.post(() -> callback.onMediaState(payload, receivedAtMs));
                 } else if ("nativeMediaPrepareState".equals(name)) {
-                    if (callback != null) callback.onPrepareState(payload);
+                    if (callback != null) mainHandler.post(() -> callback.onPrepareState(payload));
                 } else if ("nativeForceAudioFocus".equals(name)) {
-                    if (callback != null) callback.onRequestAudioRouteRefresh();
+                    if (callback != null) mainHandler.post(() -> callback.onRequestAudioRouteRefresh());
                 } else if ("nativeOpenFolder".equals(name)) {
-                    log("info", "Open folder requested from service WebView; ignored");
+                    if (callback != null) mainHandler.post(() -> callback.onOpenFolder());
                 }
             } catch (JSONException err) {
                 log("warn", "Invalid bridge payload for " + name + ": " + err.getMessage());

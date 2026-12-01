@@ -155,6 +155,7 @@ final class AndroidLibraryCatalog {
         } catch (IOException ignored) {
             return new ArrayList<>();
         }
+        out.sort((a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.title, b.title));
         return out;
     }
 
@@ -178,6 +179,7 @@ final class AndroidLibraryCatalog {
                 out.add(documentFileEntry(context, archiveMeta, folderId, treeUri, childPath, relativePrefix + childName, "android/" + nativePrefix + childName, child));
             }
         }
+        out.sort((a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.title, b.title));
         return out;
     }
 
@@ -322,6 +324,30 @@ final class AndroidLibraryCatalog {
         return name.isEmpty() ? fallback : name;
     }
 
+    static String parentFolderForPlayable(String id) {
+        String[] parts = payload(id);
+        if (id.startsWith("play:asset:") && parts.length == 2) {
+            String path = part(parts, 0);
+            return assetFolderId(parentPath(path), directoryPrefix(part(parts, 1)));
+        }
+        if (id.startsWith("play:doc:") && parts.length == 4) {
+            String nativePath = part(parts, 3);
+            if (!nativePath.startsWith("android/")) return ROOT_ID;
+            return documentFolderId(part(parts, 0), parentPath(part(parts, 1)),
+                directoryPrefix(part(parts, 2)), directoryPrefix(nativePath.substring("android/".length())));
+        }
+        return ROOT_ID;
+    }
+
+    private static String parentPath(String path) {
+        int separator = path.lastIndexOf('/');
+        return separator < 0 ? "" : path.substring(0, separator);
+    }
+
+    private static String directoryPrefix(String path) {
+        return path.substring(0, path.lastIndexOf('/') + 1);
+    }
+
     private static String assetFolderId(String assetDir, String relativePrefix) {
         return "folder:asset:" + encodePayload(assetDir, relativePrefix);
     }
@@ -381,8 +407,8 @@ final class AndroidLibraryCatalog {
             || ext.equals("vgmdz") || ext.equals("vgmpack") || ext.equals("vigamup");
     }
 
-    private static boolean isPlayable(String ext) {
-        return ext.equals("vgm") || ext.equals("vgz") || ext.equals("nsf") || ext.equals("nsfe")
+    static boolean isPlayable(String ext) {
+        return ext.equals("mbm") || ext.equals("minipsf") || ext.equals("mp3") || ext.equals("ogg") || ext.equals("wav") || ext.equals("kssx") || ext.equals("kscc") || ext.equals("mus") || ext.equals("vgm") || ext.equals("vgz") || ext.equals("nsf") || ext.equals("nsfe")
             || ext.equals("spc") || ext.equals("gym") || ext.equals("sid") || ext.equals("psid")
             || ext.equals("rsid") || ext.equals("kss") || ext.equals("hes")
             || ext.equals("ssf") || ext.equals("minissf") || ext.equals("psf") || ext.equals("psf2")

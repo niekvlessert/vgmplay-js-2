@@ -155,3 +155,17 @@ open VGMPlay.app
 ```
 
 You can also build a dmg using `build_dmg.sh`. It's also an artifact on github.
+
+## Android music folders
+
+In the Android app, tap **+ Add music folder**, select a folder containing
+music or archives, then tap **Use this folder** and grant access. Repeat to
+add another folder. Previously added folders stay in the library. The top bar
+shows the active folder names. Open **Settings → Music folders** for the list,
+locations for local storage, and controls to hide or remove a folder from the
+library.
+
+**Scan Archives** is available when the library contains an unindexed archive
+eligible for bulk scanning. Open archives larger than 200 MiB individually.
+**Audio Metadata** shows detected duration, automatic track looping, end fade
+and seeking. Play a track to check capabilities that depend on its decoder.

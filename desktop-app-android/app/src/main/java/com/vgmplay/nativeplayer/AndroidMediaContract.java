@@ -1,6 +1,7 @@
 package com.vgmplay.nativeplayer;
 
 final class AndroidMediaContract {
+    static final String ACTION_LOCAL_BIND = "com.vgmplay.nativeplayer.LOCAL_BIND";
     static final String ACTION_MEDIA_PLAY_PAUSE = "com.vgmplay.nativeplayer.MEDIA_PLAY_PAUSE";
     static final String ACTION_MEDIA_PLAY = "com.vgmplay.nativeplayer.MEDIA_PLAY";
     static final String ACTION_MEDIA_PAUSE = "com.vgmplay.nativeplayer.MEDIA_PAUSE";
@@ -25,6 +26,7 @@ final class AndroidMediaContract {
     static final String EXTRA_PAUSED = "paused";
     static final String EXTRA_DURATION_MS = "durationMs";
     static final String EXTRA_POSITION_MS = "positionMs";
+    static final String EXTRA_CAN_SEEK = "canSeek";
     static final String EXTRA_SEEK_POSITION_MS = "seekPositionMs";
     static final String EXTRA_SEEK_DELTA_MS = "seekDeltaMs";
     static final String EXTRA_ART_URI = "artUri";

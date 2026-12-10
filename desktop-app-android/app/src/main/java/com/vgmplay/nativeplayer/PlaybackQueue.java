@@ -10,8 +10,13 @@ import java.util.Map;
 final class PlaybackQueue {
     static final class Track {
         final String nativePath, archivePath, suffix, group, title, source, artUri;
+        final boolean unindexedArchive;
         long id;
         Track(String nativePath, String archivePath, String suffix, String group, String title, String source, String artUri) {
+            this(nativePath, archivePath, suffix, group, title, source, artUri, false);
+        }
+        Track(String nativePath, String archivePath, String suffix, String group, String title, String source, String artUri, boolean unindexedArchive) {
+            this.unindexedArchive = unindexedArchive;
             this.nativePath = nativePath; this.archivePath = archivePath; this.suffix = suffix; this.group = group;
             this.title = title; this.source = source; this.artUri = artUri;
         }
@@ -22,21 +27,35 @@ final class PlaybackQueue {
     }
     private final Map<String, Long> ids = new HashMap<>();
     private final LinkedHashMap<String, Track> tracks = new LinkedHashMap<>();
+    private final Map<String, Track> nextGroupTracks = new HashMap<>();
     private long nextId = 1;
     void replace(List<Track> snapshot) {
         tracks.clear();
+        Map<String, Track> firstTracks = new LinkedHashMap<>();
         for (Track track : snapshot) {
             if (track.nativePath.isEmpty() || tracks.containsKey(track.key())) continue;
             Long id = ids.get(track.key());
             if (id == null) { id = nextId++; ids.put(track.key(), id); }
             track.id = id;
             tracks.put(track.key(), track);
+            firstTracks.putIfAbsent(track.group, track);
+        }
+        nextGroupTracks.clear();
+        if (firstTracks.size() > 1) {
+            List<Track> groups = new ArrayList<>(firstTracks.values());
+            for (int i = 0; i < groups.size(); i++) {
+                nextGroupTracks.put(groups.get(i).group, groups.get((i + 1) % groups.size()));
+            }
         }
     }
-    List<Track> items() { return new ArrayList<>(tracks.values()); }
+    List<Track> items() {
+        List<Track> items = new ArrayList<>();
+        for (Track track : tracks.values()) if (!track.unindexedArchive) items.add(track);
+        return items;
+    }
     List<Track> sessionItems(Track active) {
         List<Track> items = new ArrayList<>();
-        if (active == null) return items;
+        if (active == null || active.unindexedArchive) return items;
         for (Track track : tracks.values()) {
             if (active.group.equals(track.group)) items.add(track);
         }
@@ -57,10 +76,14 @@ final class PlaybackQueue {
     }
 
     Track find(long id) {
-        for (Track track : tracks.values()) if (track.id == id) return track;
+        for (Track track : tracks.values()) if (track.id == id && !track.unindexedArchive) return track;
         return null;
     }
     Track current(String path, String archive, String suffix) { return tracks.get(Track.key(path, archive, suffix)); }
+    Track nextGroup(Track current) {
+        return current == null ? null : nextGroupTracks.get(current.group);
+    }
+
     Track adjacent(Track current, int direction) {
         List<Track> list = items();
         if (list.isEmpty()) return null;

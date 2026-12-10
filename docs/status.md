@@ -87,3 +87,14 @@ not evidence of a successful build at this revision. The checkout already had
 modified Android staged assets and dirty/untracked submodule contents before this
 work; they were left untouched. This snapshot must not be used as a clean-tree or
 release-readiness assertion.
+
+## Android Auto next game
+
+Android 0.2.1 exposes **Next game** as a MediaSession custom action. Android
+Auto places it with the playback controls or in their overflow menu. The
+action starts the first track of the next folder or archive game group in
+library order and wraps after the final group. The Android emulator test
+dispatches the action through MediaController, opens an unindexed MBM
+archive, and verifies that the next press returns to the first group.
+The existing Android playback-service regression also passed on the emulator.
+The location on a physical Android Auto display still needs verification.

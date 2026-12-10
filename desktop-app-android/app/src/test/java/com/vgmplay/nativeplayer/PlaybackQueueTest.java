@@ -49,6 +49,41 @@ public class PlaybackQueueTest {
         assertSame(member, q.adjacent(refreshedDirect, 1));
     }
 
+    @Test public void nextGameStartsFirstTrackOfNextGroupAndWraps() {
+        PlaybackQueue q = new PlaybackQueue();
+        PlaybackQueue.Track intro = track("intro", "", "");
+        PlaybackQueue.Track boss = track("boss", "", "");
+        PlaybackQueue.Track a = new PlaybackQueue.Track("pack.zip", "a.vgm", "", "game-a", "A", "", "");
+        PlaybackQueue.Track b = new PlaybackQueue.Track("pack.zip", "b.vgm", "", "game-b", "B", "", "");
+        PlaybackQueue.Track finale = new PlaybackQueue.Track("pack.zip", "finale.vgm", "", "game-b", "Finale", "", "");
+        q.replace(Arrays.asList(intro, boss, a, b, finale));
+        assertSame(a, q.nextGroup(intro));
+        assertSame(a, q.nextGroup(boss));
+        assertSame(b, q.nextGroup(a));
+        assertSame(intro, q.nextGroup(finale));
+        assertNull(q.nextGroup(null));
+
+        q.replace(Arrays.asList(intro, boss));
+        assertNull(q.nextGroup(boss));
+    }
+
+    @Test public void unindexedArchiveIsOnlyReachableThroughGameNavigation() {
+        PlaybackQueue q = new PlaybackQueue();
+        PlaybackQueue.Track song = track("intro", "", "");
+        PlaybackQueue.Track archive = new PlaybackQueue.Track("pack.zip", "", "", "pack", "Pack", "", "", true);
+        q.replace(Arrays.asList(song, archive));
+
+        assertSame(archive, q.nextGroup(song));
+        assertSame(song, q.adjacent(song, 1));
+        assertNull(q.find(archive.id));
+        assertTrue(q.sessionItems(archive).isEmpty());
+
+        PlaybackQueue.Track first = new PlaybackQueue.Track("pack.zip", "first.vgm", "", "pack", "First", "", "");
+        q.replace(Arrays.asList(song, first));
+        assertSame(first, q.nextGroup(song));
+        assertSame(first, q.find(first.id));
+    }
+
     @Test public void staleControllerSelectionNeverPlaysAnotherTrack() {
         PlaybackQueue q = new PlaybackQueue();
         PlaybackQueue.Track a = track("a", "", "");

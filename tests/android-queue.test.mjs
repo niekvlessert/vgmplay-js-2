@@ -14,8 +14,8 @@ vm.runInNewContext(source.replace('  installWhenReady();', '  window.App = Nativ
 });
 const app = () => Object.assign(Object.create(window.App.prototype), {
   playableEntries: () => [
-    { item: { nativePath: 'apk/assets/pack.zip' }, archivePath: 'game.nsf', archiveTrackPathSuffix: '|track=2', parentId: 'game', name: 'Second' },
-    { item: { nativePath: 'android/music/nolimit.mbm' }, name: 'No Limit' }
+    { playable: true, item: { nativePath: 'apk/assets/pack.zip' }, archivePath: 'game.nsf', archiveTrackPathSuffix: '|track=2', parentId: 'game', name: 'Second' },
+    { playable: true, item: { nativePath: 'android/music/nolimit.mbm' }, name: 'No Limit' }
   ],
   trackPathSuffixFor: () => '', displayNameFor: (entry) => entry.name, mediaSourceFor: () => 'Library'
 });
@@ -26,8 +26,8 @@ test('Android receives the full UI playback order with archive subtrack identity
   ui.sendAndroidPlaybackQueue();
   assert.equal(messages.length, 1);
   assert.deepEqual(JSON.parse(JSON.stringify(messages[0].items)), [
-    { nativePath: 'apk/assets/pack.zip', archivePath: 'game.nsf', suffix: '|track=2', group: 'game', title: 'Second', source: 'Library', artUri: '' },
-    { nativePath: 'android/music/nolimit.mbm', archivePath: '', suffix: '', group: 'root', title: 'No Limit', source: 'Library', artUri: '' }
+    { nativePath: 'apk/assets/pack.zip', archivePath: 'game.nsf', suffix: '|track=2', group: 'game', unindexedArchive: false, title: 'Second', source: 'Library', artUri: '' },
+    { nativePath: 'android/music/nolimit.mbm', archivePath: '', suffix: '', group: 'root', unindexedArchive: false, title: 'No Limit', source: 'Library', artUri: '' }
   ]);
   ui.sendAndroidPlaybackQueue();
   assert.equal(messages.length, 1);
@@ -48,6 +48,21 @@ test('phone search does not filter tracks for Android Auto', () => {
   });
   assert.equal(ui.playableEntries().length, 0);
   assert.equal(ui.androidPlaybackQueueItems()[0].nativePath, 'song.vgm');
+});
+
+test('unindexed archives are available for game navigation only', () => {
+  const archive = { id: 'pack', parentId: 'root', type: 'archive', item: { nativePath: 'pack.zip' } };
+  const ui = Object.assign(app(), {
+    playableEntries: window.App.prototype.playableEntries,
+    config: { showUnsupported: false },
+    children: new Map([['root', [archive]]]),
+    byId: new Map()
+  });
+  assert.equal(ui.playableEntries().length, 0);
+  assert.equal(ui.androidPlaybackQueueItems()[0].group, 'pack');
+  assert.equal(ui.androidPlaybackQueueItems()[0].unindexedArchive, true);
+  archive.archiveInspected = true;
+  assert.equal(ui.androidPlaybackQueueItems().length, 0);
 });
 
 test('queue publishing is Android-only', () => {

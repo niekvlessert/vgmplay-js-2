@@ -259,7 +259,10 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
 
             @Override
             public void onCustomAction(String action, Bundle extras) {
-                if (AndroidMediaContract.ACTION_MEDIA_TOGGLE_LOOP.equals(action)
+                if (AndroidMediaContract.ACTION_MEDIA_NEXT_GAME.equals(action)) {
+                    logControllerRoute("nextGame");
+                    playQueueTrack(nextGameTrack());
+                } else if (AndroidMediaContract.ACTION_MEDIA_TOGGLE_LOOP.equals(action)
                     || AndroidMediaContract.ACTION_MEDIA_TOGGLE_RANDOM.equals(action)) {
                     startPlayerAction(action);
                 }
@@ -474,12 +477,16 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
     }
 
     private void playNativePath(String nativePath, String title, String archivePath, String archiveTrackPathSuffix, long positionMs) {
+        playNativePath(nativePath, title, archivePath, archiveTrackPathSuffix, positionMs, false);
+    }
+
+    private void playNativePath(String nativePath, String title, String archivePath, String archiveTrackPathSuffix, long positionMs, boolean unindexedArchive) {
         logMediaRoute("prepare playback");
         resumeOnFocusGain = false;
         engineLoaded = false;
         long token = beginPlaybackPrepare(nativePath, title, archivePath, archiveTrackPathSuffix, positionMs, prepareTextFor(nativePath, archivePath));
         if (playbackEngine != null) {
-            playbackEngine.playNativePath(nativePath, title, archivePath, archiveTrackPathSuffix, positionMs, token);
+            playbackEngine.playNativePath(nativePath, title, archivePath, archiveTrackPathSuffix, positionMs, token, unindexedArchive);
         }
     }
 
@@ -704,8 +711,16 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
         PlaybackState.Builder builder = new PlaybackState.Builder()
             .setActions(actions)
             .setState(state, playbackPosition, state == PlaybackState.STATE_PLAYING ? 1f : 0f, measuredAt)
-            .setActiveQueueItemId(currentQueueItemId)
-            .addCustomAction(customAction(
+            .setActiveQueueItemId(currentQueueItemId);
+        boolean hasNextGame = nextGameTrack() != null;
+        if (hasNextGame) {
+            builder.addCustomAction(new PlaybackState.CustomAction.Builder(
+                AndroidMediaContract.ACTION_MEDIA_NEXT_GAME,
+                getString(R.string.car_next_game),
+                R.drawable.ic_auto_next_game
+            ).build());
+        }
+        builder.addCustomAction(customAction(
                 AndroidMediaContract.ACTION_MEDIA_TOGGLE_LOOP,
                 currentLoopLabel == null || currentLoopLabel.isEmpty() ? "Loop" : currentLoopLabel,
                 currentLoopMode != 0,
@@ -724,7 +739,7 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
         // should not rebind a head unit's list while the user is scrolling.
         List<Object> stateKey = Arrays.asList(state, actions, currentQueueItemId, currentDurationMs,
             currentNativePath, currentArchivePath, currentArchiveTrackPathSuffix, currentErrorMessage,
-            currentLoopMode, currentLoopLabel, currentRandomMode, currentRandomLabel);
+            currentLoopMode, currentLoopLabel, currentRandomMode, currentRandomLabel, hasNextGame);
         if (silent || !stateKey.equals(lastSessionStateKey)
             || positionNeedsPublication(playbackPosition, measuredAt)) {
             lastSessionStateKey = stateKey;
@@ -1122,7 +1137,7 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
             JSONObject item = items.optJSONObject(i);
             if (item == null) continue;
             tracks.add(new PlaybackQueue.Track(item.optString("nativePath"), item.optString("archivePath"),
-                item.optString("suffix"), item.optString("group"), item.optString("title"), item.optString("source"), item.optString("artUri")));
+                item.optString("suffix"), item.optString("group"), item.optString("title"), item.optString("source"), item.optString("artUri"), item.optBoolean("unindexedArchive")));
         }
         playbackQueue.replace(tracks);
         syncCurrentQueue();
@@ -1132,6 +1147,7 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
     private void syncCurrentQueue() {
         if (mediaSession == null) return;
         PlaybackQueue.Track active = playbackQueue.current(currentNativePath, currentArchivePath, currentArchiveTrackPathSuffix);
+        if (active != null && active.unindexedArchive) active = null;
         currentQueueItemId = active == null ? MediaSession.QueueItem.UNKNOWN_ID : active.id;
         currentMediaId = active == null ? "" : "queue:" + active.id;
         List<PlaybackQueue.Track> visible = playbackQueue.sessionItems(active);
@@ -1155,7 +1171,12 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
         currentArtUri = track.artUri;
         currentPositionMs = 0;
         currentDurationMs = 0;
-        playNativePath(track.nativePath, track.title, track.archivePath, track.suffix, 0);
+        playNativePath(track.nativePath, track.title, track.archivePath, track.suffix, 0, track.unindexedArchive);
+    }
+
+    private PlaybackQueue.Track nextGameTrack() {
+        PlaybackQueue.Track current = playbackQueue.current(currentNativePath, currentArchivePath, currentArchiveTrackPathSuffix);
+        return playbackQueue.nextGroup(current);
     }
 
     private void playAdjacent(int direction) {

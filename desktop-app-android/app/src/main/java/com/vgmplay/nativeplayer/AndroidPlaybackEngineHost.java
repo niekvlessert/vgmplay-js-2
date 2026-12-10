@@ -84,7 +84,7 @@ final class AndroidPlaybackEngineHost {
         this.callback = callback;
     }
 
-    void playNativePath(String nativePath, String title, String archivePath, String archiveTrackPathSuffix, long positionMs, long requestToken) {
+    void playNativePath(String nativePath, String title, String archivePath, String archiveTrackPathSuffix, long positionMs, long requestToken, boolean unindexedArchive) {
         requestedPlaybackToken = requestToken;
         ensureReady(() -> {
             if (requestedPlaybackToken != requestToken) return;
@@ -101,7 +101,7 @@ final class AndroidPlaybackEngineHost {
                 + "if(!app||!app.entries.length){"
                 + "if(performance.now()<deadline)setTimeout(play,100);else fail('Library not ready');return;"
                 + "}"
-                + "Promise.resolve(app.playNativeCatalogItem(nativePath,title,{positionMs:positionMs,archivePath:archivePath,archiveTrackPathSuffix:archiveTrackPathSuffix,autoPlayback:true,requestToken:requestToken}))"
+                + "Promise.resolve(app.playNativeCatalogItem(nativePath,title,{positionMs:positionMs,archivePath:archivePath,archiveTrackPathSuffix:archiveTrackPathSuffix,autoPlayback:true,forceFullIndex:" + unindexedArchive + ",requestToken:requestToken}))"
                 + ".then(function(ok){if(!ok)fail('Track could not be prepared');})"
                 + ".catch(function(err){fail(err&&err.message?err.message:String(err));});"
                 + "}play();"

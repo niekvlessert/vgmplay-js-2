@@ -166,6 +166,41 @@ public class PlaybackServiceSmokeTest {
             if (activity != null) runOnMainSync(() -> activity.finish());
         }
     }
+    @Test public void nextGameStartsFirstTrackOfUnopenedArchiveAndWraps() throws Exception {
+        try {
+            openActivity();
+            await("native library ready", () -> "true".equals(js("!!(window.__vgmNativeLibraryApp && window.__vgmNativeLibraryApp.entries.length)")));
+            js("(()=>{const a=window.__vgmNativeLibraryApp; a.playEntry(a.playableEntries().find(e=>/2nd_pm\\.s3m$/i.test(e.name)));})()");
+            await("phone audio advancing", () -> playbackSeconds() >= 1);
+            connectBrowser();
+            // Isolate two known groups so the test is independent of the bundled library.
+            js("(()=>{const a=window.__vgmNativeLibraryApp; const original=a.androidPlaybackQueueItems;"
+                + "const group=original.call(a).find(row=>/2nd_pm\\.s3m$/i.test(row.nativePath)).group;"
+                + "a.androidPlaybackQueueItems=()=>original.call(a).filter(row=>row.group===group||/nolimit\\.zip$/i.test(row.nativePath));"
+                + "a.sendAndroidPlaybackQueue();})()");
+            String nextGame = AndroidMediaContract.ACTION_MEDIA_NEXT_GAME;
+            await("next game action published", () -> controller.getPlaybackState().getCustomActions().stream()
+                .anyMatch(action -> nextGame.equals(action.getAction())));
+            controller.getTransportControls().sendCustomAction(nextGame, null);
+            await("next game plays its first track", () -> "true".equals(js(
+                "(()=>{const a=window.__vgmNativeLibraryApp; const first=a.playableEntries({includeSearch:false})"
+                + ".find(e=>e.item&&e.item.nativePath&&/nolimit\\.zip$/i.test(e.item.nativePath));"
+                + "return !!first&&a.playingEntry?.id===first.id&&a.player.isVGMPlaying&&!a.player.isPlaybackPaused;})()")));
+            await("archive is active in the media session", () ->
+                controller.getPlaybackState().getActiveQueueItemId() >= 0
+                    && controller.getPlaybackState().getState() == PlaybackState.STATE_PLAYING);
+            controller.getTransportControls().sendCustomAction(nextGame, null);
+            await("next game wraps to included folder", () -> "true".equals(js(
+                "(()=>{const a=window.__vgmNativeLibraryApp; const first=a.playableEntries({includeSearch:false})"
+                + ".find(e=>e.item&&e.item.nativePath&&!e.archivePath);"
+                + "return !!first&&a.playingEntry?.id===first.id&&a.player.isVGMPlaying&&!a.player.isPlaybackPaused;})()")));
+        } finally {
+            if (controller != null) controller.getTransportControls().stop();
+            if (browser != null) runOnMainSync(() -> browser.disconnect());
+            if (activity != null) runOnMainSync(() -> activity.finish());
+        }
+    }
+
     private void verifyProgressDoesNotRepublishState() throws Exception {
         // The system can extrapolate position on reads, so count publication callbacks.
         AtomicInteger updates = new AtomicInteger();

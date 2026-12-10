@@ -883,11 +883,12 @@
     }
 
     androidPlaybackQueueItems() {
-      return this.playableEntries({ includeSearch: false }).filter(entry => entry.item && entry.item.nativePath).map(entry => ({
+      return this.playableEntries({ includeSearch: false, includeUnindexedArchives: true }).filter(entry => entry.item && entry.item.nativePath).map(entry => ({
         nativePath: entry.item.nativePath,
         archivePath: entry.archivePath || '',
         suffix: entry.archiveTrackPathSuffix || this.trackPathSuffixFor(entry) || '',
-        group: entry.parentId || 'root',
+        group: entry.playable ? (entry.parentId || 'root') : entry.id,
+        unindexedArchive: !entry.playable,
         title: this.displayNameFor(entry),
         source: this.mediaSourceFor(entry),
         artUri: entry.metadata && entry.metadata.coverUrl || ''
@@ -1648,7 +1649,7 @@
             this.sendNativePrepareState('preparingArchive', 'Preparing archive...', requestToken, entry);
             await this.prepareNativeArchive(entry, true, isCurrent);
             if (!isCurrent()) return false;
-            const first = this.firstPlayableInSubtree(entry.id);
+            const first = this.firstPlayableInSubtree(entry.id, { includeSearch: false });
             console.log('[VGM Native] auto archive first playable', first ? first.name : '(none)');
             if (!first) {
               this.statusEl.textContent = 'Auto track unavailable';
@@ -1850,8 +1851,8 @@
       }
     }
 
-    firstPlayableInSubtree(parentId) {
-      for (const entry of this.visibleChildren(parentId)) {
+    firstPlayableInSubtree(parentId, options) {
+      for (const entry of this.visibleChildren(parentId, options)) {
         if (entry.playable) {
           const archiveParent = entry.archiveParentId ? this.byId.get(entry.archiveParentId) : null;
           if (!archiveParent || !archiveParent.archiveInspecting) {
@@ -1859,7 +1860,7 @@
           }
         }
         if (this.hasChildren(entry)) {
-          const nested = this.firstPlayableInSubtree(entry.id);
+          const nested = this.firstPlayableInSubtree(entry.id, options);
           if (nested) return nested;
         }
       }
@@ -4351,7 +4352,7 @@
       const list = this.visibleChildren(parentId, options);
       let result = [];
       for (const entry of list) {
-        if (entry.playable) {
+        if (entry.playable || (options && options.includeUnindexedArchives && isArchiveEntry(entry) && !entry.archiveInspected)) {
           result.push(entry);
         }
         if (this.hasChildren(entry)) {

@@ -144,6 +144,10 @@ considering wrapper persistence as well as the JavaScript cache objects.
   content; `VGMPlayMediaBrowserService` manages media browsing/playback integration;
   `AndroidPlaybackEngineHost` creates a playback WebView for the service.
   `native-platform.js` adapts `AndroidBridge` to the UI's handler interface.
+  Android Auto's Next game action starts the first track in the next folder
+  or archive game group and wraps at the end. Unindexed archives can be
+  opened by this action. Their entries stay out of the selectable track list
+  until indexing discovers tracks.
 - Chromium: `extension/manifest.json` selects `extension/background.js` as a
   service worker, plus a content harvester and offscreen document/worker support.
 - Firefox: `ff_extension/manifest.json` selects its own background script. Its

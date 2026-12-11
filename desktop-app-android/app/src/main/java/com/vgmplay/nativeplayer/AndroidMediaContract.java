@@ -8,6 +8,7 @@ final class AndroidMediaContract {
     static final String ACTION_MEDIA_PREVIOUS = "com.vgmplay.nativeplayer.MEDIA_PREVIOUS";
     static final String ACTION_MEDIA_NEXT = "com.vgmplay.nativeplayer.MEDIA_NEXT";
     static final String ACTION_MEDIA_NEXT_GAME = "com.vgmplay.nativeplayer.MEDIA_NEXT_GAME";
+    static final String ACTION_MEDIA_PREVIOUS_GAME = "com.vgmplay.nativeplayer.MEDIA_PREVIOUS_GAME";
     static final String ACTION_MEDIA_STOP = "com.vgmplay.nativeplayer.MEDIA_STOP";
     static final String ACTION_MEDIA_SEEK_TO = "com.vgmplay.nativeplayer.MEDIA_SEEK_TO";
     static final String ACTION_MEDIA_SEEK_RELATIVE = "com.vgmplay.nativeplayer.MEDIA_SEEK_RELATIVE";

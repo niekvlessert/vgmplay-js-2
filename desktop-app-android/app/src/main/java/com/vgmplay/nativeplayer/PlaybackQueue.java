@@ -28,6 +28,7 @@ final class PlaybackQueue {
     private final Map<String, Long> ids = new HashMap<>();
     private final LinkedHashMap<String, Track> tracks = new LinkedHashMap<>();
     private final Map<String, Track> nextGroupTracks = new HashMap<>();
+    private final Map<String, Track> previousGroupTracks = new HashMap<>();
     private long nextId = 1;
     void replace(List<Track> snapshot) {
         tracks.clear();
@@ -41,10 +42,13 @@ final class PlaybackQueue {
             firstTracks.putIfAbsent(track.group, track);
         }
         nextGroupTracks.clear();
+        previousGroupTracks.clear();
         if (firstTracks.size() > 1) {
             List<Track> groups = new ArrayList<>(firstTracks.values());
             for (int i = 0; i < groups.size(); i++) {
-                nextGroupTracks.put(groups.get(i).group, groups.get((i + 1) % groups.size()));
+                String group = groups.get(i).group;
+                nextGroupTracks.put(group, groups.get((i + 1) % groups.size()));
+                previousGroupTracks.put(group, groups.get(Math.floorMod(i - 1, groups.size())));
             }
         }
     }
@@ -80,8 +84,9 @@ final class PlaybackQueue {
         return null;
     }
     Track current(String path, String archive, String suffix) { return tracks.get(Track.key(path, archive, suffix)); }
-    Track nextGroup(Track current) {
-        return current == null ? null : nextGroupTracks.get(current.group);
+    Track adjacentGroup(Track current, int direction) {
+        Map<String, Track> destinations = direction < 0 ? previousGroupTracks : nextGroupTracks;
+        return current == null ? null : destinations.get(current.group);
     }
 
     Track adjacent(Track current, int direction) {

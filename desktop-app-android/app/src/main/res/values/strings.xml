@@ -2,4 +2,5 @@
 <resources>
     <string name="car_library">Library</string>
     <string name="car_next_game">Next game</string>
+    <string name="car_previous_game">Previous game</string>
 </resources>

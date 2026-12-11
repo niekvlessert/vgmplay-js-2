@@ -51,6 +51,9 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
     private static final String MEDIA_CHANNEL_ID = "vgmplay_auto_playback";
     private static final int MEDIA_NOTIFICATION_ID = 5002;
     private static final String CAR_ROOT_ID = "car-root";
+    // Android for Cars MetadataExtras key, sent through the framework MediaSession.
+    private static final String KEY_SUBTITLE_LINK_MEDIA_ID =
+        "androidx.car.app.mediaextensions.KEY_SUBTITLE_LINK_MEDIA_ID";
     private static final String ROOT_CHILD_LIMIT = "androidx.media.MediaBrowserCompat.Extras.KEY_ROOT_CHILDREN_LIMIT";
     private static final String ROOT_CHILD_FLAGS = "androidx.media.MediaBrowserCompat.Extras.KEY_ROOT_CHILDREN_SUPPORTED_FLAGS";
     private static final String MISSING_OPL4_ROM = "yrw801.rom";
@@ -149,6 +152,7 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
     public void onCreate() {
         super.onCreate();
         prefs = getSharedPreferences(AndroidLibraryCatalog.PREFS_NAME, Context.MODE_PRIVATE);
+        AndroidLibraryCatalog.adoptGrantedDownloadFolder(this, prefs);
         notificationManager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
         createNotificationChannel();
@@ -261,7 +265,10 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
             public void onCustomAction(String action, Bundle extras) {
                 if (AndroidMediaContract.ACTION_MEDIA_NEXT_GAME.equals(action)) {
                     logControllerRoute("nextGame");
-                    playQueueTrack(nextGameTrack());
+                    playQueueTrack(adjacentGameTrack(1));
+                } else if (AndroidMediaContract.ACTION_MEDIA_PREVIOUS_GAME.equals(action)) {
+                    logControllerRoute("previousGame");
+                    playQueueTrack(adjacentGameTrack(-1));
                 } else if (AndroidMediaContract.ACTION_MEDIA_TOGGLE_LOOP.equals(action)
                     || AndroidMediaContract.ACTION_MEDIA_TOGGLE_RANDOM.equals(action)) {
                     startPlayerAction(action);
@@ -712,12 +719,17 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
             .setActions(actions)
             .setState(state, playbackPosition, state == PlaybackState.STATE_PLAYING ? 1f : 0f, measuredAt)
             .setActiveQueueItemId(currentQueueItemId);
-        boolean hasNextGame = nextGameTrack() != null;
-        if (hasNextGame) {
+        boolean hasAdjacentGame = adjacentGameTrack(1) != null;
+        if (hasAdjacentGame) {
             builder.addCustomAction(new PlaybackState.CustomAction.Builder(
                 AndroidMediaContract.ACTION_MEDIA_NEXT_GAME,
                 getString(R.string.car_next_game),
                 R.drawable.ic_auto_next_game
+            ).build());
+            builder.addCustomAction(new PlaybackState.CustomAction.Builder(
+                AndroidMediaContract.ACTION_MEDIA_PREVIOUS_GAME,
+                getString(R.string.car_previous_game),
+                R.drawable.ic_auto_previous_game
             ).build());
         }
         builder.addCustomAction(customAction(
@@ -739,7 +751,7 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
         // should not rebind a head unit's list while the user is scrolling.
         List<Object> stateKey = Arrays.asList(state, actions, currentQueueItemId, currentDurationMs,
             currentNativePath, currentArchivePath, currentArchiveTrackPathSuffix, currentErrorMessage,
-            currentLoopMode, currentLoopLabel, currentRandomMode, currentRandomLabel, hasNextGame);
+            currentLoopMode, currentLoopLabel, currentRandomMode, currentRandomLabel, hasAdjacentGame);
         if (silent || !stateKey.equals(lastSessionStateKey)
             || positionNeedsPublication(playbackPosition, measuredAt)) {
             lastSessionStateKey = stateKey;
@@ -755,6 +767,10 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
             .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, currentMediaId == null ? "" : currentMediaId)
             .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
             .putString(MediaMetadata.METADATA_KEY_ARTIST, displaySource)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, currentTitle)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, getString(R.string.car_library))
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION, displaySource)
+            .putString(KEY_SUBTITLE_LINK_MEDIA_ID, AndroidLibraryCatalog.ROOT_ID)
             .putString(MediaMetadata.METADATA_KEY_ALBUM, "VGMPlay-JS");
         // The placeholder has its own synthetic clock. Publishing the real
         // track duration before that track exists makes some Auto controllers
@@ -1174,9 +1190,9 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
         playNativePath(track.nativePath, track.title, track.archivePath, track.suffix, 0, track.unindexedArchive);
     }
 
-    private PlaybackQueue.Track nextGameTrack() {
+    private PlaybackQueue.Track adjacentGameTrack(int direction) {
         PlaybackQueue.Track current = playbackQueue.current(currentNativePath, currentArchivePath, currentArchiveTrackPathSuffix);
-        return playbackQueue.nextGroup(current);
+        return playbackQueue.adjacentGroup(current, direction);
     }
 
     private void playAdjacent(int direction) {

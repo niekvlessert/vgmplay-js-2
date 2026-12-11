@@ -1541,7 +1541,7 @@ class VGMPlay_js {
 		}
 	}
 
-	async playFileFromFS(href_object, file, game, key, { positionSeconds = 0, isCurrent = () => true } = {}) {
+	async playFileFromFS(href_object, file, game, key, { positionSeconds = 0, isCurrent = () => true, reportDecoderRejection = false } = {}) {
 		return this._withLoadLock(async () => {
 			if (!isCurrent()) return;
 			if (game) {
@@ -1679,9 +1679,10 @@ class VGMPlay_js {
 				const ok = this.load(file);
 				if (!ok) {
 					let handled = false;
+					let loadErrorCode = 0;
 					if (this.GetLastLoadErrorCode) {
 						try {
-							const code = this.GetLastLoadErrorCode();
+							const code = loadErrorCode = this.GetLastLoadErrorCode();
 							if (code === 1 && this._showOpl4RomError) {
 								this._showOpl4RomError();
 								handled = true;
@@ -1699,6 +1700,7 @@ class VGMPlay_js {
 						} catch (e) { }
 					}
 					if (!handled) {
+						if (reportDecoderRejection && !loadErrorCode) return 'decoder-rejected';
 						this._addNoPlayableNotice(file);
 					}
 					return;

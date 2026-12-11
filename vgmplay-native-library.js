@@ -162,6 +162,11 @@
     return item.kind === 'archive' || ARCHIVE_EXTS.has(extOf(item.relativePath || item.name || item.url));
   }
 
+  // The WASM build omits FFmpeg, so MP4 archive members cannot be played.
+  function isUnsupportedArchiveMember(path) {
+    return extOf(path) === 'mp4';
+  }
+
   function isArchiveEntry(entry) {
     return entry && (entry.type === 'archive' || entry.type === 'pack');
   }
@@ -1895,6 +1900,34 @@
     }
 
     async playEntry(entry, options = {}) {
+      if (!entry || !entry.archiveParentId) return this.playSingleEntry(entry, options);
+      const entries = this.flattenPlayableTree(entry.archiveParentId, { includeSearch: false });
+      const index = entries.findIndex(candidate => candidate.id === entry.id);
+      const candidates = index < 0 ? [entry] : entries.slice(index);
+      for (const candidate of candidates) {
+        const attempt = this.playSingleEntry(candidate, options);
+        const sequence = this._playSequence;
+        const result = await attempt;
+        if (result !== 'decoder-rejected') return result;
+        if (sequence !== this._playSequence) return false;
+        candidate.playable = false;
+        const indexed = this.byId.get(candidate.id);
+        if (indexed) indexed.playable = false;
+        this.renderTree();
+      }
+
+      const message = 'No playable tracks remaining in this archive';
+      this._manualStopRequested = true;
+      this._nativeMediaErrorMessage = message;
+      this.statusEl.textContent = message;
+      this.playBtn.textContent = '▶';
+      this.playBtn.classList.remove('active');
+      this.sendNativePrepareState('failed', message, options.requestToken, entry);
+      this.sendNativeMediaState({ force: true, requestToken: options.requestToken });
+      return false;
+    }
+
+    async playSingleEntry(entry, options = {}) {
       if (!entry || !entry.item || !entry.item.url) return;
       const nativeRequestToken = Number((options && options.requestToken) || 0);
       if (options.catalogSequence != null && options.catalogSequence !== this._nativeCatalogSequence) return false;
@@ -2015,12 +2048,17 @@
         this.clearScheduledNativePrepareState();
         if (nativeRequestToken) this.sendNativePrepareState('startingAudio', 'Starting playback...', nativeRequestToken, entry);
         console.log('[VGM Native] playFileFromFS start', playPath);
-        await this.withTimeout(this.player.playFileFromFS(false, playPath, 1, 0, {
+        const result = await this.withTimeout(this.player.playFileFromFS(false, playPath, 1, 0, {
+          reportDecoderRejection: !!entry.archiveParentId,
           positionSeconds: options.positionSeconds,
           isCurrent: () => this._playSequence === seq
         }), stepTimeoutMs, 'Timed out starting playback');
         console.log('[VGM Native] playFileFromFS done', 'isVGMPlaying=' + !!this.player.isVGMPlaying, 'paused=' + !!this.player.isPlaybackPaused, 'length=' + (this.player.trackLengthSeconds || 0));
         if (this._playSequence !== seq) return;
+        if (result === 'decoder-rejected') {
+          console.warn('[VGM Native] Skipping archive track rejected by decoder', playPath);
+          return result;
+        }
         await this.ensureAndroidAudioOutput();
         if (this._playSequence !== seq) return;
         const notice = this.latestPlaybackNotice(noticeStart);
@@ -3152,7 +3190,8 @@
       if (archiveMeta.games && archiveMeta.games.length) {
         children = archiveMeta.games.map((game, index) => this.archiveGameFromMeta(entry, game, index));
       } else {
-        children = (archiveMeta.tracks || []).map((track, index) => this.archiveTrackFromMeta(entry, track, index));
+        children = (archiveMeta.tracks || []).flatMap((track, index) =>
+          isUnsupportedArchiveMember(track.path) ? [] : [this.archiveTrackFromMeta(entry, track, index)]);
       }
       children = children.concat((archiveMeta.unsupported || []).map((item, index) => this.archiveUnsupportedFromMeta(entry, item, index)));
       this.replaceChildren(entry.id, children);
@@ -3160,11 +3199,11 @@
         archiveMeta.games.forEach((game, gameIndex) => {
           const parentId = `${entry.id}:game:${gameIndex}`;
           const sourceTracks = this.tracksForArchiveGame(game);
-          const tracks = sourceTracks.map((track, trackIndex) => this.archiveTrackFromMeta(entry, track, `${gameIndex}:${trackIndex}`, parentId, {
+          const tracks = sourceTracks.flatMap((track, trackIndex) => isUnsupportedArchiveMember(track.path) ? [] : [this.archiveTrackFromMeta(entry, track, `${gameIndex}:${trackIndex}`, parentId, {
             coverDataUrl: game.coverDataUrl || '',
             coverUrl: game.coverUrl || '',
             gameTitle: game.name || ''
-          }));
+          })]);
           this.replaceChildren(parentId, tracks);
         });
       }
@@ -3524,7 +3563,9 @@
         && Array.isArray(parent.archiveFsFiles)
         && parent.archiveFsFiles.length > 0;
       if (!hasCompleteArchive) {
-        await this.inspectArchive(parent, { expand: false, force: true, fullIndex: true, keepArchiveFiles: true });
+        if (!parent.archiveFiles || !parent.archiveFiles.has(entry.archivePath)) {
+          await this.inspectArchive(parent, { expand: false, force: true, fullIndex: true, keepArchiveFiles: true });
+        }
         const wroteArchive = await this.writeFullArchiveToFs(parent);
         if (!wroteArchive) throw new Error('Complete archive bytes unavailable');
       }
@@ -3573,6 +3614,7 @@
 
     isPlayablePath(path) {
       const lower = String(path || '').toLowerCase();
+      if (isUnsupportedArchiveMember(lower)) return false;
       try {
         if (this.player && this.player.isPlayable && this.player.isPlayable(lower)) return true;
       } catch (e) {}

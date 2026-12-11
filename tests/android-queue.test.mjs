@@ -148,3 +148,91 @@ test('audio metadata uses the loaded track capabilities and labels unknown track
   assert.match(rows, /Automatic track loop=Unavailable/);
   assert.match(rows, /Seeking=Available/);
 });
+
+test('Ys VIII skips its MP4 extra in new and cached archive indexes', () => {
+  const ui = Object.assign(app(), {
+    player: { isPlayable: () => true },
+    externalizeArchiveMetaCovers() {},
+    archiveTitleFromMeta: (_meta, name) => name,
+    replaceChildren: (_id, children) => { ui.indexed = children; },
+    archiveTrackFromMeta: (_parent, track) => track,
+    recomputeAggregateDurations() {},
+    renderTree() {}
+  });
+  assert.equal(ui.isPlayablePath('ed2.MP4'), false);
+  assert.equal(ui.isPlayablePath('y8_b001.at9'), true);
+  ui.applyArchiveMetadata({ id: 'ys8', name: 'Ys VIII' }, {
+    tracks: [{ path: 'ed2.mp4' }, { path: 'y8_b001.at9' }]
+  });
+  assert.equal(ui.indexed.map(track => track.path).join(','), 'y8_b001.at9');
+});
+
+test('starting an archive track reuses the full extraction retained during indexing', async () => {
+  const parent = { archiveFiles: new Map([['y8_b001.at9', new Uint8Array([1])]]) };
+  const entry = { archiveParentId: 'ys8', archivePath: 'y8_b001.at9' };
+  const ui = Object.assign(app(), {
+    byId: new Map([['ys8', parent]]),
+    statusEl: {},
+    isArchiveResident: () => !!parent.archiveFsFiles,
+    inspectArchive: () => { throw Error('archive should not be extracted again'); },
+    archiveFsPath: (_parent, path) => '/ys8/' + path,
+    async writeFullArchiveToFs(archive) {
+      archive.archiveFsFiles = [{ filepath: '/ys8/y8_b001.at9' }];
+      return true;
+    },
+    rememberResidentArchive() {}
+  });
+  assert.equal(await ui.ensureArchiveTrackInFs(entry), '/ys8/y8_b001.at9');
+});
+
+test('archive playback skips decoder rejections and starts the next track', async () => {
+  const rejected = { id: 'bad', archiveParentId: 'pack', playable: true };
+  const playable = { id: 'good', archiveParentId: 'pack', playable: true };
+  const attempted = [];
+  const ui = Object.assign(app(), {
+    _playSequence: 0,
+    byId: new Map([[rejected.id, { ...rejected }], [playable.id, playable]]),
+    flattenPlayableTree: () => [rejected, playable],
+    renderTree() {},
+    async playSingleEntry(entry) {
+      this._playSequence++;
+      attempted.push(entry.id);
+      return entry === rejected ? 'decoder-rejected' : true;
+    }
+  });
+  assert.equal(await ui.playEntry(rejected), true);
+  assert.deepEqual(attempted, ['bad', 'good']);
+  assert.equal(ui.byId.get('bad').playable, false);
+});
+
+test('archive playback stops on a resource failure instead of skipping tracks', async () => {
+  const selected = { id: 'missing-rom', archiveParentId: 'pack', playable: true };
+  const next = { id: 'next', archiveParentId: 'pack', playable: true };
+  const ui = Object.assign(app(), {
+    flattenPlayableTree: () => [selected, next],
+    async playSingleEntry(entry) {
+      assert.equal(entry, selected);
+      return false;
+    }
+  });
+  assert.equal(await ui.playEntry(selected), false);
+  assert.equal(selected.playable, true);
+});
+
+test('all rejected tracks produce one archive-level error', async () => {
+  const track = { id: 'bad', archiveParentId: 'pack', playable: true };
+  const errors = [];
+  const ui = Object.assign(app(), {
+    _playSequence: 0,
+    byId: new Map([[track.id, track]]),
+    flattenPlayableTree: () => [track],
+    renderTree() {},
+    statusEl: {},
+    playBtn: { classList: { remove() {} } },
+    sendNativePrepareState: (stage, message) => errors.push([stage, message]),
+    sendNativeMediaState() {},
+    async playSingleEntry() { return 'decoder-rejected'; }
+  });
+  assert.equal(await ui.playEntry(track), false);
+  assert.deepEqual(errors, [['failed', 'No playable tracks remaining in this archive']]);
+});

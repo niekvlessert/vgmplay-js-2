@@ -49,7 +49,7 @@ public class PlaybackQueueTest {
         assertSame(member, q.adjacent(refreshedDirect, 1));
     }
 
-    @Test public void nextGameStartsFirstTrackOfNextGroupAndWraps() {
+    @Test public void gameNavigationStartsFirstTrackOfAdjacentGroupAndWraps() {
         PlaybackQueue q = new PlaybackQueue();
         PlaybackQueue.Track intro = track("intro", "", "");
         PlaybackQueue.Track boss = track("boss", "", "");
@@ -57,14 +57,19 @@ public class PlaybackQueueTest {
         PlaybackQueue.Track b = new PlaybackQueue.Track("pack.zip", "b.vgm", "", "game-b", "B", "", "");
         PlaybackQueue.Track finale = new PlaybackQueue.Track("pack.zip", "finale.vgm", "", "game-b", "Finale", "", "");
         q.replace(Arrays.asList(intro, boss, a, b, finale));
-        assertSame(a, q.nextGroup(intro));
-        assertSame(a, q.nextGroup(boss));
-        assertSame(b, q.nextGroup(a));
-        assertSame(intro, q.nextGroup(finale));
-        assertNull(q.nextGroup(null));
+        assertSame(a, q.adjacentGroup(intro, 1));
+        assertSame(a, q.adjacentGroup(boss, 1));
+        assertSame(b, q.adjacentGroup(a, 1));
+        assertSame(intro, q.adjacentGroup(finale, 1));
+        assertSame(b, q.adjacentGroup(intro, -1));
+        assertSame(b, q.adjacentGroup(boss, -1));
+        assertSame(a, q.adjacentGroup(finale, -1));
+        assertNull(q.adjacentGroup(null, 1));
+        assertNull(q.adjacentGroup(null, -1));
 
         q.replace(Arrays.asList(intro, boss));
-        assertNull(q.nextGroup(boss));
+        assertNull(q.adjacentGroup(boss, 1));
+        assertNull(q.adjacentGroup(boss, -1));
     }
 
     @Test public void unindexedArchiveIsOnlyReachableThroughGameNavigation() {
@@ -73,14 +78,15 @@ public class PlaybackQueueTest {
         PlaybackQueue.Track archive = new PlaybackQueue.Track("pack.zip", "", "", "pack", "Pack", "", "", true);
         q.replace(Arrays.asList(song, archive));
 
-        assertSame(archive, q.nextGroup(song));
+        assertSame(archive, q.adjacentGroup(song, 1));
+        assertSame(archive, q.adjacentGroup(song, -1));
         assertSame(song, q.adjacent(song, 1));
         assertNull(q.find(archive.id));
         assertTrue(q.sessionItems(archive).isEmpty());
 
         PlaybackQueue.Track first = new PlaybackQueue.Track("pack.zip", "first.vgm", "", "pack", "First", "", "");
         q.replace(Arrays.asList(song, first));
-        assertSame(first, q.nextGroup(song));
+        assertSame(first, q.adjacentGroup(song, 1));
         assertSame(first, q.find(first.id));
     }
 

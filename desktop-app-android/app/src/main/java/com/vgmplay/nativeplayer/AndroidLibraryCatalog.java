@@ -2,9 +2,12 @@ package com.vgmplay.nativeplayer;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.UriPermission;
 import android.content.res.AssetFileDescriptor;
 import android.content.res.AssetManager;
 import android.net.Uri;
+import android.os.Environment;
+import android.provider.DocumentsContract;
 
 import androidx.documentfile.provider.DocumentFile;
 
@@ -301,6 +304,55 @@ final class AndroidLibraryCatalog {
             if (current == null) return null;
         }
         return current;
+    }
+
+    static final String DEFAULT_DOWNLOAD_FOLDER = "vgmplay_js";
+    static final String PREF_DEFAULT_DOWNLOAD_HANDLED = "defaultDownloadHandled";
+    private static final String EXTERNAL_STORAGE_PROVIDER = "com.android.externalstorage.documents";
+    private static final String DEFAULT_DOWNLOAD_DOCUMENT =
+        "primary:" + Environment.DIRECTORY_DOWNLOADS + "/" + DEFAULT_DOWNLOAD_FOLDER;
+
+    static Uri defaultDownloadPickerLocation() {
+        return DocumentsContract.buildDocumentUri(EXTERNAL_STORAGE_PROVIDER, DEFAULT_DOWNLOAD_DOCUMENT);
+    }
+
+    static boolean isDefaultDownloadTree(Uri uri) {
+        return EXTERNAL_STORAGE_PROVIDER.equals(uri.getAuthority()) && DocumentsContract.isTreeUri(uri)
+            && DEFAULT_DOWNLOAD_DOCUMENT.equals(DocumentsContract.getTreeDocumentId(uri));
+    }
+
+    static void adoptGrantedDownloadFolder(Context context, SharedPreferences prefs) {
+        if (prefs.getBoolean(PREF_DEFAULT_DOWNLOAD_HANDLED, false)) return;
+        JSONArray dirs = loadLibraryDirs(prefs);
+        for (int i = 0; i < dirs.length(); i++) {
+            JSONObject dir = dirs.optJSONObject(i);
+            if (dir != null && isDefaultDownloadTree(Uri.parse(dir.optString("uri")))) {
+                prefs.edit().putBoolean(PREF_DEFAULT_DOWNLOAD_HANDLED, true).apply();
+                return;
+            }
+        }
+
+        for (UriPermission grant : context.getContentResolver().getPersistedUriPermissions()) {
+            Uri uri = grant.getUri();
+            if (!grant.isReadPermission() || !isDefaultDownloadTree(uri)) continue;
+            DocumentFile dir = DocumentFile.fromTreeUri(context, uri);
+            if (dir == null || !dir.isDirectory() || !dir.canRead()) continue;
+
+            JSONObject entry = new JSONObject();
+            try {
+                entry.put("uri", uri.toString());
+                entry.put("name", DEFAULT_DOWNLOAD_FOLDER);
+                entry.put("enabled", true);
+            } catch (JSONException e) {
+                throw new IllegalStateException(e);
+            }
+            dirs.put(entry);
+            prefs.edit()
+                .putString(PREF_LIBRARY_DIRS, dirs.toString())
+                .putBoolean(PREF_DEFAULT_DOWNLOAD_HANDLED, true)
+                .apply();
+            return;
+        }
     }
 
     private static JSONArray loadLibraryDirs(SharedPreferences prefs) {
@@ -620,6 +672,8 @@ final class AndroidLibraryCatalog {
                     if (track == null) continue;
                     JSONObject metadata = track.optJSONObject("metadata");
                     String archivePath = track.optString("path", fallbackPath);
+                    // Ignore MP4 rows from archive metadata saved before the WASM format filter.
+                    if (archivePath.toLowerCase(Locale.ROOT).endsWith(".mp4")) continue;
                     String suffix = track.optString("trackPathSuffix", "");
                     String title = track.optString("name", "");
                     if (title.isEmpty() && metadata != null) title = metadata.optString("trackTitle", metadata.optString("title", ""));

@@ -98,3 +98,14 @@ dispatches the action through MediaController, opens an unindexed MBM
 archive, and verifies that the next press returns to the first group.
 The existing Android playback-service regression also passed on the emulator.
 The location on a physical Android Auto display still needs verification.
+
+## Android Auto 0.2.2
+
+The playback screen supports Previous game and offers a library link through
+the subtitle on compatible displays. Android offers the system folder picker
+once for Download/vgmplay_js and can reuse a previously granted read permission.
+
+Native archive playback skips entries rejected by the decoder and tries the
+remaining tracks within the same archive. Specific failures, such as a
+missing ROM, still surface. MP4 files stay out of archive track lists, including
+those restored from cached metadata. The WASM build does not use FFmpeg.

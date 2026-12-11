@@ -13,6 +13,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.provider.DocumentsContract;
 import android.util.Log;
 import android.view.View;
 import android.view.Window;
@@ -40,6 +41,7 @@ public class MainActivity extends Activity {
     private VGMPlayMediaBrowserService service;
     private boolean bound;
     private Intent pendingIntent;
+    private static final String PREF_DEFAULT_DOWNLOAD_OFFERED = "defaultDownloadOffered";
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
@@ -48,6 +50,7 @@ public class MainActivity extends Activity {
             setContentView(playerView);
             applySystemBarInsets(playerView);
             if (pendingIntent != null) { service.handlePlayerIntent(pendingIntent); pendingIntent = null; }
+            if (hasWindowFocus()) offerDefaultDownloadFolder();
         }
         @Override public void onServiceDisconnected(ComponentName name) { service = null; }
     };
@@ -81,7 +84,10 @@ public class MainActivity extends Activity {
     @Override protected void onResume() { super.onResume(); hideSystemBars(); }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (focused) hideSystemBars();
+        if (focused) {
+            hideSystemBars();
+            offerDefaultDownloadFolder();
+        }
     }
     @Override protected void onDestroy() {
         if (service != null) service.detachPlayer(this);
@@ -143,8 +149,19 @@ public class MainActivity extends Activity {
         root.requestApplyInsets();
     }
 
+    private void offerDefaultDownloadFolder() {
+        if (service == null || prefs.getBoolean(AndroidLibraryCatalog.PREF_DEFAULT_DOWNLOAD_HANDLED, false)
+            || prefs.getBoolean(PREF_DEFAULT_DOWNLOAD_OFFERED, false)) return;
+
+        prefs.edit().putBoolean(PREF_DEFAULT_DOWNLOAD_OFFERED, true).apply();
+        openMusicFolder();
+    }
+
     private void openMusicFolder() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        if (!prefs.getBoolean(AndroidLibraryCatalog.PREF_DEFAULT_DOWNLOAD_HANDLED, false)) {
+            intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, AndroidLibraryCatalog.defaultDownloadPickerLocation());
+        }
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
             | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
             | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
@@ -217,6 +234,9 @@ public class MainActivity extends Activity {
                 dirs.put(dir);
             }
             saveLibraryDirs(dirs);
+            if (AndroidLibraryCatalog.isDefaultDownloadTree(treeUri)) {
+                prefs.edit().putBoolean(AndroidLibraryCatalog.PREF_DEFAULT_DOWNLOAD_HANDLED, true).apply();
+            }
         } catch (JSONException err) {
             Log.w(TAG, "Could not save selected music folder", err);
         }

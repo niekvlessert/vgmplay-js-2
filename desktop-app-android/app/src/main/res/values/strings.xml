@@ -3,4 +3,6 @@
     <string name="car_library">Library</string>
     <string name="car_next_game">Next game</string>
     <string name="car_previous_game">Previous game</string>
+    <string name="car_browse_games">Browse games</string>
+    <string name="car_show_tracks">Track list</string>
 </resources>

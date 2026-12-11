@@ -931,6 +931,7 @@
         archiveTrackPathSuffix: entry ? (entry.archiveTrackPathSuffix || this.trackPathSuffixFor(entry) || '') : '',
         artUri: entry && entry.metadata ? (entry.metadata.coverUrl || '') : '',
         playing,
+        underrun: playing && !!p?.outputUnderrun,
         paused,
         stopped: reallyStopped && !playing && !paused,
         durationMs: p && p.trackLengthSeconds ? Math.round(p.trackLengthSeconds * 1000) : 0,
@@ -1003,6 +1004,7 @@
     currentPlaybackSeconds() {
       const p = this.player;
       if (!p) return 0;
+      if (p.getPlaybackSample && p.sampleRate) return p.getPlaybackSample() / p.sampleRate;
       if (p.context && p.isVGMPlaying && !p.isPlaybackPaused && Number.isFinite(p.playbackStartTime)) {
         const elapsed = p.context.currentTime - p.playbackStartTime;
         return Math.max(0, (p.startSample && p.sampleRate ? p.startSample / p.sampleRate : 0) + elapsed);
@@ -1900,23 +1902,64 @@
     }
 
     async playEntry(entry, options = {}) {
-      if (!entry || !entry.archiveParentId) return this.playSingleEntry(entry, options);
-      const entries = this.flattenPlayableTree(entry.archiveParentId, { includeSearch: false });
+      if (!entry) return this.playSingleEntry(entry, options);
+      const skipRom = !!window.VGMPLAY_ANDROID_PLAYER;
+      if (!entry.archiveParentId && !skipRom) return this.playSingleEntry(entry, options);
+      const entries = entry.archiveParentId
+        ? this.flattenPlayableTree(entry.archiveParentId, { includeSearch: false })
+        : [entry];
       const index = entries.findIndex(candidate => candidate.id === entry.id);
-      const candidates = index < 0 ? [entry] : entries.slice(index);
-      for (const candidate of candidates) {
-        const attempt = this.playSingleEntry(candidate, options);
+      let candidates = index < 0 ? [entry] : entries.slice(index);
+      const groupsMissingRom = new Set();
+      let missingRom = false;
+      const attempted = new Set();
+      for (let i = 0; i < candidates.length; i++) {
+        const candidate = candidates[i];
+        if (attempted.has(candidate.id)) continue;
+        attempted.add(candidate.id);
+        if (missingRom && isArchiveEntry(candidate) && !candidate.playable) {
+          const sequence = this._playSequence;
+          const isCurrent = () => sequence === this._playSequence;
+          this.sendNativePrepareState('preparingArchive', 'Preparing archive...', options.requestToken, candidate);
+          await this.prepareNativeArchive(candidate, false, isCurrent);
+          if (!isCurrent()) return false;
+          const tracks = this.flattenPlayableTree(candidate.id, { includeSearch: false });
+          candidates = candidates.slice(0, i + 1).concat(tracks, candidates.slice(i + 1));
+          continue;
+        }
+        if (groupsMissingRom.has(candidate.parentId) && candidate.metadata?.requiresOpl4Rom) continue;
+        const attempt = this.playSingleEntry(candidate, {
+          ...options, skipMissingOpl4Rom: skipRom,
+          ...(i > 0 ? { positionSeconds: 0 } : {})
+        });
         const sequence = this._playSequence;
         const result = await attempt;
-        if (result !== 'decoder-rejected') return result;
         if (sequence !== this._playSequence) return false;
+        if (result === 'missing-opl4-rom') {
+          groupsMissingRom.add(candidate.parentId);
+          this.rememberOpl4Requirement(candidate);
+          if (!missingRom) {
+            missingRom = true;
+            const library = this.playableEntries({ includeSearch: false, includeUnindexedArchives: true });
+            const group = library.filter(track => track.playable !== false && track.parentId === candidate.parentId);
+            const groupIndex = group.findIndex(track => track.id === candidate.id);
+            const libraryIndex = library.findIndex(track => track.id === candidate.id);
+            const nextGroups = library.slice(libraryIndex + 1).concat(library.slice(0, libraryIndex));
+            const remainingGroup = groupIndex < 0 ? group : group.slice(groupIndex + 1).concat(group.slice(0, groupIndex));
+            candidates = candidates.slice(0, i + 1).concat(remainingGroup,
+              nextGroups.filter(track => track.parentId !== candidate.parentId || isArchiveEntry(track)));
+          }
+          continue;
+        }
+        if (result !== 'decoder-rejected') return result;
         candidate.playable = false;
         const indexed = this.byId.get(candidate.id);
         if (indexed) indexed.playable = false;
         this.renderTree();
       }
 
-      const message = 'No playable tracks remaining in this archive';
+      const message = missingRom ? 'yrw801.rom missing. No other playable tracks found.'
+        : 'No playable tracks remaining in this archive';
       this._manualStopRequested = true;
       this._nativeMediaErrorMessage = message;
       this.statusEl.textContent = message;
@@ -1925,6 +1968,25 @@
       this.sendNativePrepareState('failed', message, options.requestToken, entry);
       this.sendNativeMediaState({ force: true, requestToken: options.requestToken });
       return false;
+    }
+
+    rememberOpl4Requirement(entry) {
+      entry.metadata = { ...entry.metadata, requiresOpl4Rom: true };
+      const parent = entry.archiveParentId && this.byId?.get(entry.archiveParentId);
+      const pack = this.archiveMetaCache?.packsBySha?.[parent?.archiveSha];
+      if (!pack) {
+        if (!entry.archiveParentId && this.trackMetaCache) this.saveTrackMetadata(entry);
+        return;
+      }
+      let changed = false;
+      const tracks = (pack.tracks || []).concat((pack.games || []).flatMap(game => game.tracks || []));
+      for (const track of tracks) {
+        if (track.path !== entry.archivePath || (track.trackPathSuffix || '') !== (entry.archiveTrackPathSuffix || '')) continue;
+        if (track.metadata?.requiresOpl4Rom) continue;
+        track.metadata = { ...track.metadata, requiresOpl4Rom: true };
+        changed = true;
+      }
+      if (changed) this.saveArchiveMetaCache();
     }
 
     async playSingleEntry(entry, options = {}) {
@@ -2050,13 +2112,14 @@
         console.log('[VGM Native] playFileFromFS start', playPath);
         const result = await this.withTimeout(this.player.playFileFromFS(false, playPath, 1, 0, {
           reportDecoderRejection: !!entry.archiveParentId,
+          skipMissingOpl4Rom: !!options.skipMissingOpl4Rom,
           positionSeconds: options.positionSeconds,
           isCurrent: () => this._playSequence === seq
         }), stepTimeoutMs, 'Timed out starting playback');
         console.log('[VGM Native] playFileFromFS done', 'isVGMPlaying=' + !!this.player.isVGMPlaying, 'paused=' + !!this.player.isPlaybackPaused, 'length=' + (this.player.trackLengthSeconds || 0));
         if (this._playSequence !== seq) return;
-        if (result === 'decoder-rejected') {
-          console.warn('[VGM Native] Skipping archive track rejected by decoder', playPath);
+        if (result === 'decoder-rejected' || result === 'missing-opl4-rom') {
+          console.warn('[VGM Native] Skipping track', result, playPath);
           return result;
         }
         await this.ensureAndroidAudioOutput();
@@ -2207,12 +2270,8 @@
       for (let i = 0; i < buffers; i++) {
         try {
           if (!p.isVGMPlaying || p.isPlaybackPaused || (p.VGMEnded && p.VGMEnded())) break;
-          const buf = p.generateBuffer();
-          p.workletNode.port.postMessage({
-            type: 'buffer',
-            left: buf.left,
-            right: buf.right
-          }, [buf.left.buffer, buf.right.buffer]);
+          if ((p._submittedFrames || 0) >= p._spcOutputLimit()) break;
+          p._queueAudioBuffer(p.generateBuffer());
         } catch (e) {
           break;
         }
@@ -2779,6 +2838,7 @@
             metadata: {
               title: name.replace(/\.[^.]+$/, ''),
               status: 'Playable',
+              ...(format === 'MWM' ? { requiresOpl4Rom: true } : {}),
               format,
               content: info.content || 'Playable audio file',
               backend: info.backend || '',
@@ -3050,6 +3110,7 @@
         title: baseName(relPath).replace(/\.[^.]+$/, ''),
         format,
         status: 'Playable',
+        ...(format === 'MWM' ? { requiresOpl4Rom: true } : {}),
         content: info.content || 'Playable audio file',
         backend: info.backend || '',
         container: dirname(relPath),
@@ -4261,7 +4322,7 @@
     handleStoppedPlayback() {
       const p = this.player;
       if (!p || !this.playingEntry || this._manualStopRequested || this._nativeAdvancingAfterStop || this._loadingTrack) return;
-      if (p.loopMode === 1) return;
+      if (p.loopMode === 1 || p.usesSpcDrain?.()) return;
       const endKey = this.playingEntry.id;
       if (this._nativeEndedKey === endKey) return;
       this._nativeEndedKey = endKey;
@@ -4281,7 +4342,7 @@
       this.timeTotalEl.textContent = total ? this.formatTime(total) : '0:00';
       this.timeCurrentEl.textContent = this.formatTime(current);
       this.progressEl.style.width = (!isTrackLooping && total) ? Math.min(100, (current / total) * 100) + '%' : '0';
-      if (p && p.trackLengthSeconds && !isTrackLooping && current >= total && !p.isPlaybackPaused) {
+      if (p && !p.usesSpcDrain?.() && p.trackLengthSeconds && !isTrackLooping && current >= total && !p.isPlaybackPaused) {
         if (this._loadingTrack) return;
         const endKey = this.playingEntry ? this.playingEntry.id : 'current';
         if (p.loopMode === 2 && this._nativeEndedKey !== endKey) {

@@ -109,3 +109,19 @@ Native archive playback skips entries rejected by the decoder and tries the
 remaining tracks within the same archive. Specific failures, such as a
 missing ROM, still surface. MP4 files stay out of archive track lists, including
 those restored from cached metadata. The WASM build does not use FFmpeg.
+
+## Android Auto 0.2.3
+
+The playback clock follows the samples consumed by the audio worklet. Silence
+during a buffer underrun adds no progress. SPC playback advances when its
+configured duration or decoder end is reached and the worklet has consumed
+the remaining samples.
+
+Android Auto can use Browse games at the top of the queue to select a game
+without opening the full media browser. The current track continues while
+switching views. Previous and Next game use distinct directional icons.
+
+Android skips tracks that require a missing OPL4 ROM, trying the remaining
+tracks in the same game first. MWM requirements are recorded during archive
+indexing. For other tracks, the app records a missing OPL4 ROM when reported
+by the decoder.

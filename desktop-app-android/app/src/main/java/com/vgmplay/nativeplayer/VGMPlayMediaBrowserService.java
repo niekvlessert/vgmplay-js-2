@@ -51,6 +51,7 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
     private static final String MEDIA_CHANNEL_ID = "vgmplay_auto_playback";
     private static final int MEDIA_NOTIFICATION_ID = 5002;
     private static final String CAR_ROOT_ID = "car-root";
+    private static final long QUEUE_VIEW_SWITCH_ID = Integer.MAX_VALUE;
     // Android for Cars MetadataExtras key, sent through the framework MediaSession.
     private static final String KEY_SUBTITLE_LINK_MEDIA_ID =
         "androidx.car.app.mediaextensions.KEY_SUBTITLE_LINK_MEDIA_ID";
@@ -124,6 +125,9 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
     private String currentArchiveTrackPathSuffix = "";
     private String currentMediaId = "";
     private boolean currentPlaying;
+    private boolean currentUnderrun;
+    private boolean showQueueGames;
+    private boolean publishedQueueGames;
     private boolean currentPaused;
     private boolean currentPreparing;
     private String currentPrepareText = "";
@@ -231,7 +235,7 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
 
             @Override public void onSkipToQueueItem(long id) {
                 logControllerRoute("skipToQueueItem");
-                playQueueTrack(playbackQueue.find(id));
+                selectSessionQueueItem(id);
             }
 
             @Override
@@ -409,7 +413,7 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
 
     private void playMediaId(String mediaId) {
         if (mediaId != null && mediaId.startsWith("queue:")) {
-            try { playQueueTrack(playbackQueue.find(Long.parseLong(mediaId.substring(6)))); }
+            try { selectSessionQueueItem(Long.parseLong(mediaId.substring(6))); }
             catch (NumberFormatException ignored) {}
             return;
         }
@@ -717,19 +721,19 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
         long measuredAt = silent ? now : positionUpdatedAtMs;
         PlaybackState.Builder builder = new PlaybackState.Builder()
             .setActions(actions)
-            .setState(state, playbackPosition, state == PlaybackState.STATE_PLAYING ? 1f : 0f, measuredAt)
+            .setState(state, playbackPosition, state == PlaybackState.STATE_PLAYING && (silent || !currentUnderrun) ? 1f : 0f, measuredAt)
             .setActiveQueueItemId(currentQueueItemId);
         boolean hasAdjacentGame = adjacentGameTrack(1) != null;
         if (hasAdjacentGame) {
             builder.addCustomAction(new PlaybackState.CustomAction.Builder(
-                AndroidMediaContract.ACTION_MEDIA_NEXT_GAME,
-                getString(R.string.car_next_game),
-                R.drawable.ic_auto_next_game
-            ).build());
-            builder.addCustomAction(new PlaybackState.CustomAction.Builder(
                 AndroidMediaContract.ACTION_MEDIA_PREVIOUS_GAME,
                 getString(R.string.car_previous_game),
                 R.drawable.ic_auto_previous_game
+            ).build());
+            builder.addCustomAction(new PlaybackState.CustomAction.Builder(
+                AndroidMediaContract.ACTION_MEDIA_NEXT_GAME,
+                getString(R.string.car_next_game),
+                R.drawable.ic_auto_next_game
             ).build());
         }
         builder.addCustomAction(customAction(
@@ -749,7 +753,7 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
         }
         // Android advances the displayed clock from the last timestamp. Routine polls
         // should not rebind a head unit's list while the user is scrolling.
-        List<Object> stateKey = Arrays.asList(state, actions, currentQueueItemId, currentDurationMs,
+        List<Object> stateKey = Arrays.asList(state, currentUnderrun, actions, currentQueueItemId, currentDurationMs,
             currentNativePath, currentArchivePath, currentArchiveTrackPathSuffix, currentErrorMessage,
             currentLoopMode, currentLoopLabel, currentRandomMode, currentRandomLabel, hasAdjacentGame);
         if (silent || !stateKey.equals(lastSessionStateKey)
@@ -822,6 +826,7 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
         currentArchivePath = payload.optString("archivePath", "");
         currentArchiveTrackPathSuffix = payload.optString("archiveTrackPathSuffix", "");
         currentPlaying = playing;
+        currentUnderrun = playing && payload.optBoolean("underrun", false);
         currentPaused = paused;
         currentDurationMs = payload.optLong("durationMs", 0);
         currentCanSeek = payload.optBoolean("canSeek", false);
@@ -1166,16 +1171,60 @@ public class VGMPlayMediaBrowserService extends MediaBrowserService {
         if (active != null && active.unindexedArchive) active = null;
         currentQueueItemId = active == null ? MediaSession.QueueItem.UNKNOWN_ID : active.id;
         currentMediaId = active == null ? "" : "queue:" + active.id;
-        List<PlaybackQueue.Track> visible = playbackQueue.sessionItems(active);
-        if (PlaybackQueue.sameSessionItems(publishedQueue, visible)) return;
+        List<PlaybackQueue.Track> visible = showQueueGames
+            ? playbackQueue.sessionGames(active) : playbackQueue.sessionItems(active);
+        if (showQueueGames) {
+            currentQueueItemId = MediaSession.QueueItem.UNKNOWN_ID;
+            if (active != null) {
+                for (PlaybackQueue.Track game : visible) {
+                    if (game.group.equals(active.group)) {
+                        currentQueueItemId = game.id;
+                        break;
+                    }
+                }
+            }
+        }
+        if (publishedQueueGames == showQueueGames && PlaybackQueue.sameSessionItems(publishedQueue, visible)) return;
         publishedQueue = visible;
+        publishedQueueGames = showQueueGames;
         List<MediaSession.QueueItem> items = new ArrayList<>();
+        if (!visible.isEmpty()) {
+            MediaDescription switchView = new MediaDescription.Builder()
+                .setMediaId("queue:" + QUEUE_VIEW_SWITCH_ID)
+                .setTitle(getString(showQueueGames ? R.string.car_show_tracks : R.string.car_browse_games))
+                .build();
+            items.add(new MediaSession.QueueItem(switchView, QUEUE_VIEW_SWITCH_ID));
+        }
         for (PlaybackQueue.Track track : visible) {
+            String title = showQueueGames && !track.unindexedArchive && !track.source.isEmpty() ? track.source : track.title;
             MediaDescription.Builder description = new MediaDescription.Builder()
-                .setMediaId("queue:" + track.id).setTitle(track.title).setSubtitle(track.source);
+                .setMediaId("queue:" + track.id).setTitle(title).setSubtitle(showQueueGames ? track.title : track.source);
             items.add(new MediaSession.QueueItem(description.build(), track.id));
         }
+        mediaSession.setQueueTitle(getString(showQueueGames ? R.string.car_browse_games : R.string.car_show_tracks));
         mediaSession.setQueue(items.isEmpty() ? null : items);
+    }
+
+    private void selectSessionQueueItem(long id) {
+        if (id == QUEUE_VIEW_SWITCH_ID && !publishedQueue.isEmpty()) {
+            showQueueGames = !showQueueGames;
+            syncCurrentQueue();
+            updateSessionState();
+            return;
+        }
+        if (showQueueGames) {
+            for (PlaybackQueue.Track game : publishedQueue) {
+                if (game.id == id) {
+                    showQueueGames = false;
+                    syncCurrentQueue();
+                    updateSessionState();
+                    playQueueTrack(game);
+                    return;
+                }
+            }
+            return;
+        }
+        playQueueTrack(playbackQueue.find(id));
     }
 
     private void playQueueTrack(PlaybackQueue.Track track) {

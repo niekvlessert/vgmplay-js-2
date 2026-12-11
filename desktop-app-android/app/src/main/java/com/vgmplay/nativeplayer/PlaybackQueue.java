@@ -27,6 +27,7 @@ final class PlaybackQueue {
     }
     private final Map<String, Long> ids = new HashMap<>();
     private final LinkedHashMap<String, Track> tracks = new LinkedHashMap<>();
+    private final List<Track> groupStarts = new ArrayList<>();
     private final Map<String, Track> nextGroupTracks = new HashMap<>();
     private final Map<String, Track> previousGroupTracks = new HashMap<>();
     private long nextId = 1;
@@ -41,10 +42,12 @@ final class PlaybackQueue {
             tracks.put(track.key(), track);
             firstTracks.putIfAbsent(track.group, track);
         }
+        groupStarts.clear();
+        groupStarts.addAll(firstTracks.values());
         nextGroupTracks.clear();
         previousGroupTracks.clear();
         if (firstTracks.size() > 1) {
-            List<Track> groups = new ArrayList<>(firstTracks.values());
+            List<Track> groups = groupStarts;
             for (int i = 0; i < groups.size(); i++) {
                 String group = groups.get(i).group;
                 nextGroupTracks.put(group, groups.get((i + 1) % groups.size()));
@@ -67,6 +70,21 @@ final class PlaybackQueue {
         if (items.size() <= 100) return items;
         int start = Math.max(0, Math.min(items.indexOf(active) - 50, items.size() - 100));
         return new ArrayList<>(items.subList(start, start + 100));
+    }
+
+    List<Track> sessionGames(Track active) {
+        if (groupStarts.size() <= 99) return new ArrayList<>(groupStarts);
+        int selected = 0;
+        if (active != null) {
+            for (int i = 0; i < groupStarts.size(); i++) {
+                if (groupStarts.get(i).group.equals(active.group)) {
+                    selected = i;
+                    break;
+                }
+            }
+        }
+        int start = Math.max(0, Math.min(selected - 49, groupStarts.size() - 99));
+        return new ArrayList<>(groupStarts.subList(start, start + 99));
     }
 
     static boolean sameSessionItems(List<Track> left, List<Track> right) {

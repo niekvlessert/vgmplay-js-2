@@ -11,6 +11,10 @@ class VGMPlayProcessor extends AudioWorkletProcessor {
     this.currentChunk = null;
     this.currentOffset = 0;
     this.playing = false;
+    this.epoch = 0;
+    this.framesPlayed = 0;
+    this.lastReport = 0;
+    this.underrun = false;
 
     this.port.onmessage = (e) => {
       const msg = e.data;
@@ -25,6 +29,10 @@ class VGMPlayProcessor extends AudioWorkletProcessor {
         this.queue = [];
         this.currentChunk = null;
         this.currentOffset = 0;
+        this.epoch = msg.epoch || 0;
+        this.framesPlayed = 0;
+        this.lastReport = 0;
+        this.underrun = false;
       }
     };
   }
@@ -79,10 +87,19 @@ class VGMPlayProcessor extends AudioWorkletProcessor {
       }
     }
 
-    // Request more data when queue is getting low
-    if (this.queue.length < 6) {
-      this.port.postMessage({ type: 'need-data' });
+    this.framesPlayed += written;
+    const underrun = written < frameCount;
+    const needsData = this.queue.length < 6;
+    if (needsData || underrun !== this.underrun || this.framesPlayed - this.lastReport >= 2048) {
+      this.port.postMessage({
+        type: needsData ? 'need-data' : 'progress',
+        epoch: this.epoch,
+        framesPlayed: this.framesPlayed,
+        underrun
+      });
+      this.lastReport = this.framesPlayed;
     }
+    this.underrun = underrun;
 
     return true;
   }

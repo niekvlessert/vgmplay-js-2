@@ -46,7 +46,7 @@ export function installAudio(VGMPlay_js) {
 		// Paused seeks leave it stopped; play() must prime fresh audio on resume.
 		this.generatingAudio = false;
 		if (this.workletNode) {
-			this.workletNode.port.postMessage({ type: 'stop' });
+			this._resetOutputClock(targetSample);
 			if (!this.isPlaybackPaused) {
 				if (this.context && this.context.state === 'suspended') {
 					this.context.resume().catch(error => {
@@ -151,11 +151,7 @@ export function installAudio(VGMPlay_js) {
 				this.splitter.connect(this.analyserRight, 1);
 
 				// Handle data requests from the worklet
-				this.workletNode.port.onmessage = (e) => {
-					if (e.data.type === 'need-data') {
-						this._pumpBuffers();
-					}
-				};
+				this.workletNode.port.onmessage = (e) => this._handleWorkletMessage(e.data);
 			} catch (err) {
     if (this.debugMode) console.error('AudioWorklet failed to load:', err);
     return false;
@@ -339,6 +335,64 @@ if (this._initCache && !this._cacheReady) {
 		return { left, right };
 	};
 
+	VGMPlay_js.prototype._resetOutputClock = function (sample = 0) {
+		this._outputEpoch = (this._outputEpoch || 0) + 1;
+		this._outputStartSample = sample;
+		this._outputFrames = 0;
+		this._submittedFrames = 0;
+		this.outputUnderrun = false;
+		this.workletNode.port.postMessage({ type: 'stop', epoch: this._outputEpoch });
+	};
+
+	VGMPlay_js.prototype.getPlaybackSample = function () {
+		if (this.isPlaybackPaused) return this.visualSamplePosition || 0;
+		if (Number.isFinite(this._outputFrames)) return this._outputStartSample + this._outputFrames;
+		if (!this.isVGMPlaying || !this.context) return this.visualSamplePosition || 0;
+		return Math.max(0, this.startSample + (this.context.currentTime - this.playbackStartTime) * this.sampleRate);
+	};
+
+	VGMPlay_js.prototype._handleWorkletMessage = function (data) {
+		if (data.epoch !== this._outputEpoch) return;
+		this._outputFrames = data.framesPlayed;
+		const changed = this.outputUnderrun !== data.underrun;
+		this.outputUnderrun = data.underrun;
+		if (changed && this.isVGMPlaying && !this.isPlaybackPaused && this._nativeLibraryApp) {
+			this._nativeLibraryApp.sendNativeMediaState();
+		}
+		if (data.type === 'need-data') this._pumpBuffers();
+	};
+
+	VGMPlay_js.prototype.usesSpcDrain = function () {
+		const track = this.activeGame?.playableList?.[this.currentFileKey];
+		return /\.spc(?:\||$)/i.test(track?.filepath || '');
+	};
+
+	VGMPlay_js.prototype._spcOutputLimit = function () {
+		if (!this.usesSpcDrain() || !this.totalSampleCount || (this.loopMode === 1 && this.currentTrackSupportsLoop)) return Infinity;
+		return Math.max(0, Math.ceil(this.totalSampleCount - (this._outputStartSample || 0)));
+	};
+
+	VGMPlay_js.prototype._queueAudioBuffer = function (buf) {
+		const submitted = this._submittedFrames || 0;
+		const limit = this._spcOutputLimit();
+		const count = Math.min(buf.left.length, limit - submitted);
+		if (count <= 0) return;
+		const left = buf.left.subarray(0, count);
+		const right = buf.right.subarray(0, count);
+		if (Number.isFinite(limit)) {
+			const fadeFrames = this.sampleRate * 2;
+			if (limit > fadeFrames) {
+				for (let i = Math.max(0, limit - submitted - fadeFrames); i < count; i++) {
+					const gain = (limit - submitted - i) / fadeFrames;
+					left[i] *= gain;
+					right[i] *= gain;
+				}
+			}
+		}
+		this._submittedFrames = submitted + count;
+		this.workletNode.port.postMessage({ type: 'buffer', left, right }, [left.buffer, right.buffer]);
+	};
+
 	VGMPlay_js.prototype._pumpBuffers = function () {
 		if (this._isLoadingFile || !this.isVGMPlaying || this.isPlaybackPaused) return;
 
@@ -347,7 +401,10 @@ if (this._initCache && !this._cacheReady) {
 		if (!this.isVGMPlaying) return;
 
 		// Check if VGM ended (for formats without length info)
-		if (this.VGMEnded()) {
+		const spc = this.usesSpcDrain();
+		const ended = this.VGMEnded() || (spc && (this._submittedFrames || 0) >= this._spcOutputLimit());
+		if (ended && spc && (this._outputFrames || 0) < (this._submittedFrames || 0)) return;
+		if (ended) {
 			if (!this.emulatorFinished) {
 				this.emulatorFinished = true;
 				const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
@@ -365,6 +422,8 @@ if (this._initCache && !this._cacheReady) {
 					// For vgmstream: seek to 0 for gapless loop (avoids stop/reopen)
 					if (this.IsVGMStream && this.IsVGMStream()) {
 						this.SeekVGM(0, 0);
+						this._resetOutputClock();
+						this.workletNode.port.postMessage({ type: 'start' });
 						this.samplesGenerated = 0;
 						this.visualSamplePosition = 0;
 						this.startSample = 0;
@@ -404,14 +463,10 @@ if (this._initCache && !this._cacheReady) {
 			return;
 		}
 
-		// Generate and send a few buffers
+		// Check between chunks so we never queue more audio after SPC ends.
 		for (let i = 0; i < 2; i++) {
-			const buf = this.generateBuffer();
-			this.workletNode.port.postMessage({
-				type: 'buffer',
-				left: buf.left,
-				right: buf.right
-			}, [buf.left.buffer, buf.right.buffer]);
+			if (spc && (this.VGMEnded() || (this._submittedFrames || 0) >= this._spcOutputLimit())) break;
+			this._queueAudioBuffer(this.generateBuffer());
 		}
 	};
 
@@ -455,6 +510,7 @@ if (this._initCache && !this._cacheReady) {
 				}
 			}
 		}
+		if (!Number.isFinite(this._outputFrames)) this._resetOutputClock(this.startSample || 0);
 		this._startPsfPrefill();
 		if (this.isMobile) {
 			this._resetMobileIdleTimer();
@@ -505,6 +561,7 @@ if (this._initCache && !this._cacheReady) {
 	};
 
 	VGMPlay_js.prototype.pause = function () {
+		this.visualSamplePosition = this.getPlaybackSample();
 		this.isPlaybackPaused = true;
 		if (window.Android) window.Android.updatePlaybackState(false);
 		if (this.buttonTogglePlayback) {
@@ -512,12 +569,6 @@ if (this._initCache && !this._cacheReady) {
 		}
 		if (this.isMobile) {
 			this._setMobileView('ui');
-		}
-
-		// Update visual position one last time to save state
-		if (this.context) {
-			const elapsed = this.context.currentTime - this.playbackStartTime;
-			this.visualSamplePosition = this.startSample + (elapsed * this.sampleRate);
 		}
 
 		// Tell worklet to stop outputting (keeps buffers)
@@ -543,7 +594,7 @@ if (this._initCache && !this._cacheReady) {
 		}
 
 		if (this.workletNode) {
-			this.workletNode.port.postMessage({ type: 'stop' });
+			this._resetOutputClock();
 		}
 		this._stopPsfPrefill();
 
@@ -604,21 +655,14 @@ if (this._initCache && !this._cacheReady) {
 	VGMPlay_js.prototype._checkTrackEnd = function () {
 		if (!this.isVGMPlaying || !this.totalSampleCount) return;
 
-		let currentSample;
-		if (this.isPlaybackPaused) {
-			currentSample = this.visualSamplePosition;
-		} else if (this.context) {
-			const elapsed = this.context.currentTime - this.playbackStartTime;
-			currentSample = this.startSample + (elapsed * this.sampleRate);
-		} else {
-			currentSample = 0;
-		}
+		let currentSample = this.getPlaybackSample();
 
 		// Clamp to legitimate range
 		if (currentSample < 0) currentSample = 0;
 		if (currentSample > this.totalSampleCount) currentSample = this.totalSampleCount;
 
 		this.visualSamplePosition = currentSample;
+		if (this.usesSpcDrain()) return;
 
 		// If loop mode is track and the track supports looping, keep playing
 		if (this.loopMode === 1 && this.currentTrackSupportsLoop) {

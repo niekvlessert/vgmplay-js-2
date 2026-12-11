@@ -236,3 +236,40 @@ test('all rejected tracks produce one archive-level error', async () => {
   assert.equal(await ui.playEntry(track), false);
   assert.deepEqual(errors, [['failed', 'No playable tracks remaining in this archive']]);
 });
+
+test('missing OPL4 ROM tries other tracks in the same game before moving on', async () => {
+  const prior = { id: 'prior', archiveParentId: 'pack', parentId: 'game' };
+  const broken = { id: 'broken', archiveParentId: 'pack', parentId: 'game' };
+  const sibling = { id: 'sibling', archiveParentId: 'pack', parentId: 'game' };
+  const next = { id: 'next', archiveParentId: 'pack2', parentId: 'game2' };
+  const calls = [];
+  const ui = Object.assign(app(), {
+    playableEntries: () => [prior, broken, sibling, next],
+    flattenPlayableTree: () => [prior, broken, sibling],
+    async playSingleEntry(track, options) {
+      calls.push([track.id, options.positionSeconds]);
+      return track === next ? true : 'missing-opl4-rom';
+    }
+  });
+  assert.equal(await ui.playEntry(broken, { positionSeconds: 30 }), true);
+  assert.deepEqual(calls, [['broken', 30], ['sibling', 0], ['prior', 0], ['next', 0]]);
+});
+
+test('missing OPL4 ROM opens the next game even before it is indexed', async () => {
+  const broken = { id: 'broken', parentId: 'old', playable: true };
+  const archive = { id: 'cold', parentId: 'old', type: 'archive', playable: false };
+  const next = { id: 'next', parentId: 'cold', archiveParentId: 'cold', playable: true };
+  const events = [];
+  const ui = Object.assign(app(), {
+    playableEntries: () => [broken, archive],
+    flattenPlayableTree: () => [next],
+    sendNativePrepareState() {},
+    async prepareNativeArchive(entry) { events.push(entry.id); },
+    async playSingleEntry(entry) {
+      events.push(entry.id);
+      return entry === broken ? 'missing-opl4-rom' : true;
+    }
+  });
+  assert.equal(await ui.playEntry(broken), true);
+  assert.deepEqual(events, ['broken', 'cold', 'next']);
+});

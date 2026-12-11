@@ -78,6 +78,7 @@ public class PlaybackServiceSmokeTest {
                 .findFirst().orElseThrow(AssertionError::new).getMediaId();
             MediaBrowser.MediaItem direct = bundledFile(includedId, "2nd_pm.s3m");
             MediaBrowser.MediaItem reality = bundledFile(includedId, "2nd_reality.s3m");
+            verifyGameQueueSwitch(selectedId);
             MediaBrowser.MediaItem archive = bundledFile(includedId, "nolimit.zip");
             require(direct.isPlayable() && reality.isPlayable() && archive.isBrowsable() && !archive.isPlayable(),
                 "Included Music has direct tracks and a separate browsable archive");
@@ -199,6 +200,20 @@ public class PlaybackServiceSmokeTest {
             if (browser != null) runOnMainSync(() -> browser.disconnect());
             if (activity != null) runOnMainSync(() -> activity.finish());
         }
+    }
+
+    private void verifyGameQueueSwitch(long playingId) throws Exception {
+        MediaSession.QueueItem toggle = controller.getQueue().get(0);
+        require(toggle.getQueueId() != playingId, "game browser is a distinct queue entry");
+        controller.getTransportControls().skipToQueueItem(toggle.getQueueId());
+        await("game list published", () -> controller.getQueue().stream().anyMatch(item ->
+            item.getDescription().getTitle().toString().toLowerCase(java.util.Locale.ROOT).contains("nolimit")));
+        require(controller.getPlaybackState().getState() == PlaybackState.STATE_PLAYING,
+            "opening games keeps the current track playing");
+        controller.getTransportControls().skipToQueueItem(toggle.getQueueId());
+        await("track queue restored", () -> controller.getPlaybackState().getActiveQueueItemId() == playingId
+            && controller.getQueue().stream().noneMatch(item ->
+                item.getDescription().getTitle().toString().toLowerCase(java.util.Locale.ROOT).contains("nolimit")));
     }
 
     private void verifyProgressDoesNotRepublishState() throws Exception {
